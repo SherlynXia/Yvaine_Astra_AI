@@ -14,7 +14,7 @@
 | 后端框架 | Python FastAPI + Uvicorn |
 | LLM 对话 | DeepSeek API（默认 `deepseek-flash`）/ 本地 Ollama，流式输出 |
 | TTS 语音 | 火山引擎豆包语音合成 2.0（双向流式 + phoneme） |
-| 记忆系统 | SQLite 十一表 + ChromaDB 四 collection（bge-small-zh-v1.5 本地加载） |
+| 记忆系统 | SQLite 十二表 + ChromaDB 四 collection（bge-small-zh-v1.5 本地加载） |
 
 ---
 
@@ -41,11 +41,11 @@ Yvaine_Astra_AI/
 │   ├── memory/                     # 🧬 记忆层
 │   │   ├── short_term.py           # ConversationStore（history + summaries 内存）
 │   │   ├── summarizer.py           # 上下文压缩（写内存，不落库）
-│   │   ├── database.py             # SQLite 十一表（含 workspace + relationship）
+│   │   ├── database.py             # SQLite 十二表（含 workspace + relationship + llm_traces）
 │   │   ├── vector_store.py         # ChromaDB 四 collection（+ workspace_items）
 │   │   ├── extractor.py            # 事实提取 + memory_layer 分流 + 关系抽取
 │   │   ├── reflection.py           # 用户规律反思（含衰减/强化）
-│   │   ├── retriever.py            # 七段检索：核心事实/相关/理解/经验/工作话题/关系/短期
+│   │   ├── retriever.py            # 六段按需检索：核心事实/相关/理解/经验/工作话题/关系
 │   │   ├── lifecycle.py            # TTL + 衰减 + 话题归档 + 反思调度
 │   │   ├── workspace.py            # 工作记忆：话题匹配 + 素材写入 + 归档
 │   │   ├── relationship.py         # 关系网：AI↔用户三维 + 用户↔用户融合 + 隐私梯度
@@ -420,7 +420,7 @@ ChatMessage {
 | 上下文压缩 | `ConversationStore.summaries` | 溢出窗口摘要 | 连接断开即清 |
 | 反馈数据 | `feedback` | 👍/👎 手动 + 熵筛自动候选 | 永久，训练用 |
 
-#### SQLite 十一表
+#### SQLite 十二表
 
 | 表 | 关键字段 | 说明 |
 | :--- | :--- | :--- |
@@ -434,7 +434,8 @@ ChatMessage {
 | `user_user_relationships` | `user_a`, `user_b`, `relation_type`, `closeness`, `confidence`, `is_mutual`, `observed_sentiment`, `observed_mentions` | 用户间关系（融合后） |
 | `relation_claims` | `claimant_id`, `target_id`, `relation_type`, `stated_closeness` | 单方声明（多对多，融合前） |
 | `conversation_history` | `session_id`, `user_id`, `role` | 短期记忆逐字 |
-| `feedback` | `manual_rating`, `entropy_score`, `value_tier`, `user_message`, `ai_reply` | 训练数据源（自动熵筛 + 人工评价，所有对话入库） |
+| `feedback` | `manual_rating`, `entropy_score`, `value_tier`, `prompt_profile`, `user_message`, `ai_reply` | 训练数据源（自动熵筛 + 人工评价，所有对话入库） |
+| `llm_traces` | `task_type`, `model`, `prompt`, `response`, `parsed_ok`, `prompt_version` | 结构化任务调用记录，供训练记忆提取模型 |
 
 #### ChromaDB 四 collection
 
@@ -442,7 +443,7 @@ ChatMessage {
 | :--- | :--- | :--- |
 | `user_memories` | `user_memories` | `subject_id + scope + type` 过滤 |
 | `ai_reflections` | `ai_reflections` | 按 `user_id` 过滤，`importance < 0.4` 不注入 |
-| `ai_behaviors` | `ai_behaviors` | 全局，不区分用户 |
+| `ai_behaviors` | `ai_behaviors` | 全局，不区分用户（待办：关系加权） |
 | `workspace_items` | `workspace_items` | 按 `topic_id` 过滤（话题内去重） |
 
 #### 写入规则
@@ -480,10 +481,11 @@ LLM 调用失败 → 降级为追加（`旧内容；新内容`），不丢内容
 - `expires_at` 到期（精确时间点，无 importance 保护）→ 硬删
 - `ai_reflections` / `ai_behaviors` **不衰减、不删**
 
-#### 反思衰减（C 方案）
+#### 反思合并
 
-- `dist < 0.1`（几乎重复）→ `importance +0.05`（强化）
-- `0.1 ≤ dist < 0.25`（相近冲突）→ 旧反思 `importance -0.15`
+- `dist < 0.1`（几乎重复）→ `importance +0.05`（强化，不新增）
+- `0.1 ≤ dist < 0.3`（相近）→ LLM 合并成一条，更新旧反思，不新增
+- `dist ≥ 0.3` → 全新反思，新增
 - `importance < 0.4` 的反思休眠：**留在库中不删，检索时不注入**
 - 休眠的反思被再次强化（`dist < 0.1`）可复活
 
@@ -496,9 +498,8 @@ LLM 调用失败 → 降级为追加（`旧内容；新内容`），不丢内容
 
 #### 短期记忆
 
-- 触发：`build_memory_block` 每次对话都查
-- 查询：`conversation_history` 按 `session_id` + 最近 3 天，**不区分用户**，从新到旧累加（`max 800 字符`）
-- 注入：`【近期对话】` 段，显示"谁在什么时候说了什么"
+- 当前状态：`build_memory_block` 不再注入 `conversation_history`，由 `ConversationStore.history` 覆盖最近 10 轮
+- 保留 `_short_term_block` 函数，等“多用户房间”语义落地后按条件恢复（见待办）
 
 #### 长期记忆：工作记忆（workspace）
 
@@ -509,7 +510,7 @@ LLM 调用失败 → 降级为追加（`旧内容；新内容`），不丢内容
 - `user`：关于人本身的稳定属性、喜好、长期目标、情绪
 - `workspace`：当前创作/讨论的素材、设定、情节、角色
 - **拿不准 → workspace**（工作记忆可恢复，长期记忆清理代价高）
-- strong 模式（用户说"记住…"）→ 强制 `user`
+- strong 模式不再强制 user，由 LLM 按内容性质判定
 
 **话题匹配**：
 
@@ -713,13 +714,12 @@ pnpm run tauri dev
 用户输入
 → useChat.send() → WebSocket
 → core/chat_service.chat_stream()
-    ├── memory/retriever 七段检索：
-    │   ├── user_memories：核心事实 + 话题相关（按隐私梯度过滤）
-    │   ├── ai_reflections：你对这个人的理解（importance ≥ 0.4）
-    │   ├── ai_behaviors：你从过往学到的经验
-    │   ├── workspace：当前工作话题（active，按 user_id 严格隔离）
-    │   ├── relationship：你和他的关系（三维 + 他认识的人）
-    │   └── conversation_history：最近 3 天，从新到旧取（max 800 字符）
+    ├── memory/retriever 六段按需检索：
+    │   ├── user_memories：核心事实（永远）+ 话题相关（按隐私梯度过滤）
+    │   ├── ai_reflections：你对这个人的理解（importance ≥ 0.4，按 query 检索）
+    │   ├── ai_behaviors：你从过往学到的经验（按 query 检索）
+    │   ├── workspace：当前工作话题（query 含工作词才注入）
+    │   └── relationship：你和他的关系（query 含人名/关系词才注入）
     ├── 记忆提取分流：
     │   ├── user_memories：关于人的稳定信息
     │   ├── workspace：当前项目素材
@@ -774,7 +774,7 @@ WebSocket 断开
 should_reflect(user_id, min_new=5)：自上次反思新增 fact+event ≥5？
     ├── 是 → generate_reflections
     │        → LLM 从 user_memories 归纳规律
-    │        → 写入 ai_reflections（dist<0.1 强化旧的，0.1-0.25 衰减旧的）
+    │        → 写入 ai_reflections（dist<0.1 强化，0.1-0.3 LLM 合并，≥0.3 新增）
     └── 否 → 跳过
 ```
 
@@ -832,10 +832,15 @@ ai_reflections / ai_behaviors：不衰减、不删
 - prompt 花括号未双写导致 `KeyError`
 - `insert_feedback` 误用不存在的 `feedback_id` 列 → 改为 `id AUTOINCREMENT` + `cur.lastrowid`
 - `feedback` 表 `rating` 列混用语义（auto/good/bad/manual）→ 拆为 `value_tier`（自动分级）+ `manual_rating`（人工评价）
-- `entropy.py` 只看 user_message 的碎片化 → 改为 user_message 和 ai_reply 都算，AI 回复“没人味”也会被降权
+- `retriever` 七段全量注入 → 按需触发（工作话题/关系段/短期记忆按条件注入），`memory_block` 从 1016 字降到 297-632 字
+- `extractor` spec 全量注入 → 拆分 `_SPEC_CORE` / `_SPEC_RELATION`，relation 规则只在人名命中时注入，prompt 从 2081 字降到 1057 字
 
 **待办（backlog）：**
 - 声纹识别（`user_manager` 接口已预留）
 - 主动发言（`proactive/loop.py`，让"明天提醒"类事件真正兑现）
+- 聊天房间语义（`session_id` 升级为 `room_id`，多用户共享对话；`_short_term_block` 按条件恢复）
+- `ai_behaviors` 关系加权（别人触发的经验按当前用户亲密度打折，避免对所有人一刀切）
+- 关键词判断 → 意图分类器（需要标注 200+ 条，训一个小模型替换 `_WORK_KEYWORDS` / `_RELATION_KEYWORDS`）
+- `collect.py` + `questions.json` 知识数据采集（bare profile）
 - workspace 跨用户协作（`subject_ids` 共享）
 - 记忆库索引优化（`_daily_count` 改 range 查询，`solidify_decay` 加 WHERE 过滤）

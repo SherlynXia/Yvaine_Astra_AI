@@ -121,6 +121,9 @@ def add_reflection(reflection_id: str, content: str, user_id: str):
 def query_reflections(query_text: str, user_id: str, top_k: int = 3) -> list[dict]:
     return _query("ai_reflections", query_text, {"user_id": user_id}, top_k)
 
+def update_reflection(reflection_id: str, content: str, user_id: str):
+    """更新反思正文（Chroma 会重新 embed）"""
+    _get_collection("ai_reflections").update(ids=[reflection_id], documents=[content])
 
 def delete_reflection(reflection_id: str):
     _delete("ai_reflections", reflection_id)

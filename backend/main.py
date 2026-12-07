@@ -82,11 +82,11 @@ async def lifespan(app: FastAPI):
     # ===== startup =====
 
     # 1. 记忆生命周期任务
-    if ChatService._provider is None:
+    if ChatService._tool_provider is None:
         log("[Memory] ⚠️ LLM Provider 未配置，生命周期任务跳过")
     else:
         from memory.lifecycle import lifecycle_loop
-        asyncio.create_task(lifecycle_loop(ChatService._provider, interval_hours=6.0))
+        asyncio.create_task(lifecycle_loop(ChatService._tool_provider, interval_hours=6.0))
         log("[Memory] 🧹 生命周期任务已启动（每 6 小时）")
 
     # 2. ChromaDB 异步预热

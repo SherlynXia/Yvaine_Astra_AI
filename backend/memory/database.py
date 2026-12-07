@@ -173,6 +173,17 @@ def _init_tables():
         CREATE INDEX IF NOT EXISTS idx_rc_claimant ON relation_claims(claimant_id);
         CREATE INDEX IF NOT EXISTS idx_rc_target ON relation_claims(target_id);
 
+        CREATE TABLE IF NOT EXISTS llm_traces (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_type      TEXT NOT NULL,
+            model          TEXT NOT NULL,
+            prompt         TEXT NOT NULL,
+            response       TEXT NOT NULL,
+            parsed_ok      INTEGER DEFAULT 1,
+            prompt_version TEXT DEFAULT 'v1',
+            created_at     TEXT NOT NULL
+        );
+
     """)
 
     conn.execute(
@@ -201,6 +212,18 @@ def _init_tables():
                 print(f"[Memory] 🔧 迁移：user_user_relationships 新增 {col} 列", flush=True)
     except Exception as e:
         print(f"[Memory] ⚠️ 迁移 user_user_relationships 失败: {e}", flush=True)
+
+    try:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(user_memories)").fetchall()]
+        for col, ddl in [
+            ("superseded_by", "ALTER TABLE user_memories ADD COLUMN superseded_by TEXT"),
+            ("supersede_reason", "ALTER TABLE user_memories ADD COLUMN supersede_reason TEXT"),
+        ]:
+            if col not in cols:
+                conn.execute(ddl)
+                print(f"[Memory] 🔧 迁移：user_memories 新增 {col} 列", flush=True)
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 supersede 字段失败: {e}", flush=True)
 
     conn.commit()
 
@@ -411,6 +434,16 @@ def reinforce_reflection(reflection_id: str, delta: float = 0.05) -> tuple[float
     conn.commit()
     return old_imp, new_imp
 
+def update_reflection_content(reflection_id: str, content: str, evidence_ids: str = "") -> None:
+    conn = get_conn()
+    conn.execute(
+        "UPDATE ai_reflections SET content = ?, evidence_ids = ?, "
+        "last_accessed = ?, access_count = access_count + 1 "
+        "WHERE reflection_id = ?",
+        (content, evidence_ids, _now(), reflection_id),
+    )
+    conn.commit()
+
 # ========== AI 行为经验 ==========
 
 def insert_behavior(user_id: str, content: str, importance: float = 0.7, source: str = "user_feedback") -> str:
@@ -491,22 +524,40 @@ def insert_feedback(
     entropy_score: float | None = None,
     value_tier: str = "low",
     manual_rating: str | None = None,
+    prompt_profile: str = "default",
 ) -> int:
     conn = get_conn()
     cur = conn.execute(
         "INSERT INTO feedback "
         "(message_id, session_id, user_id, user_message, ai_reply, "
-        " emotion, tts_emotion, entropy_score, value_tier, manual_rating, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        " emotion, tts_emotion, entropy_score, value_tier, manual_rating, "
+        " prompt_profile, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             message_id, session_id, user_id, user_message, ai_reply,
             emotion, tts_emotion, entropy_score, value_tier, manual_rating,
-            _now(),
+            prompt_profile, _now(),
         ),
     )
     conn.commit()
     return cur.lastrowid
 
+def insert_llm_trace(
+    task_type: str,
+    model: str,
+    prompt: str,
+    response: str,
+    parsed_ok: int = 1,
+    prompt_version: str = "v1",
+) -> None:
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO llm_traces "
+        "(task_type, model, prompt, response, parsed_ok, prompt_version, created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (task_type, model, prompt, response, parsed_ok, prompt_version, _now()),
+    )
+    conn.commit()
 
 def get_feedback_stats() -> dict:
     conn = get_conn()

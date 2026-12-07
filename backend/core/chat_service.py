@@ -15,7 +15,8 @@ from core.action_parser import ActionParser, map_action_to_live2d
 class ChatService:
     """对话服务：注入 LLMProvider 即可工作"""
 
-    _provider: LLMProvider | None = None
+    _chat_provider: LLMProvider | None = None
+    _tool_provider: LLMProvider | None = None
     _system_prompt: str = ""
     _relation_asked: dict[str, set[str]] = {}     # session_id → 问过的名字集合
     _relation_pending: dict[str, str] = {}        # session_id → 待回答的目标名字
@@ -25,8 +26,10 @@ class ChatService:
     # ========== 配置 ==========
 
     @classmethod
-    def configure(cls, provider: LLMProvider | None, system_prompt: str) -> None:
-        cls._provider = provider
+    def configure(cls, provider: LLMProvider | None, system_prompt: str,
+                  tool_provider: LLMProvider | None = None) -> None:
+        cls._chat_provider = provider
+        cls._tool_provider = tool_provider or provider
         cls._system_prompt = system_prompt
         if provider is None:
             print("[Chat] ⚠️ 未配置 LLM Provider，对话将不可用", flush=True)
@@ -198,15 +201,29 @@ class ChatService:
         except Exception as e:
             print(f"[Chat] ⚠️ 关系识别失败: {e}", flush=True)
 
-        # 4. 异步任务
+        # 4. 异步任务：串行执行，避免并发触发 API 限流
         asyncio.create_task(
-            extractor.extract_and_store(cls._provider, user_id, user_message, reply)
+            cls._run_tool_tasks(user_id, user_name, user_message, reply)
         )
-        asyncio.create_task(
-            extractor.reflect_on_self(
-                cls._provider, user_id, user_name, user_message, reply
+
+    @classmethod
+    async def _run_tool_tasks(cls, user_id, user_name, user_message, reply):
+        """结构化任务串行跑：反思在前，提取在后，中间让出 1 秒"""
+        try:
+            await extractor.reflect_on_self(
+                cls._tool_provider, user_id, user_name, user_message, reply
             )
-        )
+        except Exception as e:
+            print(f"[Chat] ⚠️ 被动反思失败: {e}", flush=True)
+
+        await asyncio.sleep(1.0)   # 给 API 喘息，避免 RPM 撞墙
+
+        try:
+            await extractor.extract_and_store(
+                cls._tool_provider, user_id, user_message, reply
+            )
+        except Exception as e:
+            print(f"[Chat] ⚠️ 记忆提取失败: {e}", flush=True)
 
     # ========== 非流式对话（保留兼容） ==========
 
@@ -215,7 +232,7 @@ class ChatService:
         if not session_id:
             session_id = str(uuid.uuid4())
 
-        if cls._provider is None:
+        if cls._chat_provider is None:
             return "抱歉，我的大脑暂时离线了...", "难过", session_id
 
         user_id = await user_manager.identify_user(session_id=session_id)
@@ -230,7 +247,7 @@ class ChatService:
         conv.add("user", user_message)
 
         try:
-            raw_reply = await cls._provider.chat(conv.get_messages())
+            raw_reply = await cls._chat_provider.chat(conv.get_messages())
         except Exception as e:
             print(f"[Chat] ❌ Provider 调用失败: {e}", flush=True)
             conv.system_prompt = original_prompt
@@ -258,7 +275,7 @@ class ChatService:
         if not session_id:
             session_id = str(uuid.uuid4())
 
-        if cls._provider is None:
+        if cls._chat_provider is None:
             text = "抱歉，我的大脑暂时离线了..."
             yield {"type": "chunk", "text": text}
             yield {"type": "final", "text": text, "emotion": "难过",
@@ -293,7 +310,7 @@ class ChatService:
         conv.system_prompt = original_prompt + identity_prefix + relation_hint + memory_block
 
         if memory_block:
-            print(f"[Chat] 🧠 注入记忆 {memory_block.count('- ')} 条", flush=True)
+            print(f"[Chat] 🧠 注入记忆 {memory_block.count('- ')} 条，{len(memory_block)} 字", flush=True)
             print(f"[Chat] 📄 memory_block:\n{memory_block}", flush=True)
         else:
             print("[Chat] 🧠 注入记忆 0 条", flush=True)
@@ -305,7 +322,7 @@ class ChatService:
         full_clean = ""
 
         try:
-            async for chunk in cls._provider.chat_stream(conv.get_messages()):
+            async for chunk in cls._chat_provider.chat_stream(conv.get_messages()):
                 clean, acts = parser.feed(chunk)
                 for a in acts:
                     tag = map_action_to_live2d(a)
@@ -355,7 +372,7 @@ class ChatService:
 
         try:
             await extractor.self_review(
-                cls._provider, user_id, user_name, conv.history[-12:]
+                cls._tool_provider, user_id, user_name, conv.history[-12:]
             )
         except Exception as e:
             print(f"[Chat] ⚠️ 主动回看失败: {e}", flush=True)

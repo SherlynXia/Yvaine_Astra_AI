@@ -18,7 +18,7 @@ async def compress_to_memory(conv, overflow_messages: list[dict]):
     """压缩溢出对话，存进 ConversationStore.summaries（内存）"""
     from core.chat_service import ChatService
 
-    provider = ChatService._provider
+    provider = ChatService._tool_provider
     if provider is None or not overflow_messages:
         return
 

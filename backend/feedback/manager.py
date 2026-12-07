@@ -41,6 +41,7 @@ def save_feedback(context: dict, rating: str) -> bool:
             entropy_score=metrics["score"],
             value_tier=metrics["tier"],
             manual_rating=rating,
+            prompt_profile="default",
         )
         print(f"[Feedback] ✅ 人工评价补插 {rating}: {message_id[:8]}", flush=True)
         return True
@@ -73,6 +74,7 @@ def save_auto_candidate(context: dict) -> dict:
             entropy_score=result["score"],
             value_tier=tier,
             manual_rating=None,
+            prompt_profile="default",
         )
         print(
             f"[Feedback] 📝 {tier} score={result['score']:.3f} | {um[:40]!r}",

@@ -35,124 +35,55 @@ SELF_REFLECT_TRIGGERS = [
     "我是说", "我的意思是", "你理解错",
 ]
 
+# 疑问词：出现即视为“在问问题”，不是“在说自己的事”
+_QUESTION_WORDS = [
+    "什么", "怎么", "为什么", "哪", "谁", "如何", "多少", "几",
+    "是不是", "能不能", "可不可以", "有没有", "对不对", "好不好",
+    "干嘛", "干啥", "吗", "呢",
+]
+
 THRESHOLD_SKIP = 1.0
 THRESHOLD_STRONG = 4.0
 MAX_MEMORIES_PER_DAY = 20
 
 
 # ========== Prompt ==========
-_COMMON_OUTPUT_SPEC = """
-【输出格式】
-严格 JSON 数组，每个元素：
-{{
-  "action": "add" | "invalidate" | "update",
-  "memory_layer": "user" | "workspace",
-  "type": "fact" | "event" | "emotion",
-  "content": "一句话描述",
-  "subject_name": "关于谁：当前说话人名字 / 已知用户名 / 'self'（你自己的观察）",
-  "scope": "private | shared",
-  "evidence": "用户原话中的证据片段（必须原样出现）",
-  "target_memory_id": "action 为 invalidate/update 时填，否则空字符串",
-  "importance": 0.0-1.0,
-  "expires_in_days": null,
-  "item_type": "setting | character | plot | idea | draft",
-  "topic_hint": "话题提示（15字以内）",
-  "relation_info": null,
-  "mentioned_relations": []
+_SPEC_CORE = """
+输出严格 JSON 数组，元素字段：
+action(add|invalidate|update), memory_layer(user|workspace), type(fact|event|emotion),
+content(一句话), subject_name(当前说话人或'self'), scope(private|shared),
+evidence(原话片段), target_memory_id(invalidate/update 时填), importance(0-1),
+expires_in_days(event 时填天数:今天=1/这周末=7/下个月=30),
+item_type(workspace 时填:setting/character/plot/idea/draft),
+topic_hint(15字内), relation_info(声明关系时填), mentioned_relations(提到已知用户且有情感时填)
 
-}}
+【memory_layer】
+- user：关于人的稳定信息（身份/喜好/目标/情绪/明确要求记住的）
+- workspace：当前创作/讨论的素材/设定/情节/角色/临时想法
+- 拿不准 → workspace
+- 判断：3个月后仍成立且关于人 → user；只在这个项目里成立 → workspace
+- 寒暄、提问 → 不输出
 
-【memory_layer 判定（最重要）】
-- user：关于**人本身**的稳定信息
-  * 强信号：我叫/我是/我喜欢/我讨厌/长期情绪（"我最近很焦虑"）/明确关系（"X 是我朋友"）
-  * 跨话题仍然成立的事实
-  * 用户明确要求长期记住的事
-- workspace：当前创作/讨论/项目的**素材、设定、情节、角色**
-  * "绘星的设定是…""这个角色叫…""我在构思…""这个情节要…"
-  * 只对当前话题/项目有意义的临时想法、草稿
-  * **拿不准时默认 workspace**（宁可进工作记忆，也不要污染长期记忆）
-- 判断准则：这条信息**3 个月后**还成立吗？
-  * 成立且关于人 → user
-  * 只在这个项目/这段对话里成立 → workspace
-  * 寒暄、提问 → 不输出
+【type】（仅 user）：fact 稳定属性 | event 有时间性 | emotion 当下情绪(imp 0.4-0.6)
 
-【type 判定】（memory_layer=user 时才有意义）
-- fact：稳定的属性、喜好、身份、长期目标
-- event：有时间性、跨话题仍成立的事件
-- emotion：当下的情绪状态，importance 建议 0.4-0.6
+【scope】private 本人隐私（情绪/敏感经历/第三方私密）/ shared 场景内可见（爱好/公开身份/关系）
 
-【expires_in_days 判定】（仅 memory_layer=user 且 type=event）
-- null：永不过期
-- 具体天数：**不含缓冲**，填实际相对天数
-  * "今天" → 1
-  * "明天" / "明天上午" → 1
-  * "后天" → 2
-  * "这周末" → 7
-  * "下周一" → 7
-  * "下个月" → 30
-- 准则：这件事**过了那个时间点**还有意义吗？没有 → 填天数
-- 重要：不要预留缓冲。到点即过期，宁早勿晚。
+【action】add 新内容 / invalidate 明确否定旧记忆 / update 修正旧记忆
+"""
 
-【item_type 判定】（仅 memory_layer=workspace）
-- setting：世界观、地理、规则、背景设定
-- character：角色、人物、性格、关系
-- plot：情节、剧情走向、事件发展
-- idea：灵感、想法、概念、思路
-- draft：草稿、初步方案、临时内容
-
-【scope 判定】
-- private：只有本人能知道（情绪、敏感经历、第三方私密信息）
-- shared：场景内所有人可见（爱好、公开身份、关系、一般日常）
-
-【action 判定】
-- add：新内容
-- invalidate：用户明确否定旧记忆（"我不喜欢牛奶了"）
-- update：用户修正旧记忆（"我其实叫夏凛，不是夏林"）
-
-【relation_info 判定】
-- 仅当用户**明确说出**关系声明时填写，否则填 null（大多数情况）
-- action 判定：
-  * add：首次声明关系（"夏凛是我朋友"）
-  * update：修正/改变已有关系（"夏凛现在是我女朋友了"、"夏凛不算朋友，是同事"）
-  * invalidate：否定/解除关系（"夏凛不是我朋友了"、"我和夏凛闹掰了"）
-- relation_type（invalidate 时填 "unknown"）：
-  * friend / family / colleague / partner / rival
-- confidence：
-  * 用户明确声明 → 0.9
-  * 用户转述 → 0.7
-  * 模糊不清 → 0.4（低于 0.5 不写入）
+_SPEC_RELATION = """
+【relation_info 判定】（仅用户明确声明关系时填，否则 null）
+- action：add（首次声明）/ update（修正）/ invalidate（解除）
+- relation_type：friend / family / colleague / partner / rival（invalidate 填 unknown）
+- confidence：明确声明 0.9，转述 0.7，模糊 <0.5 不写
+- closeness：0-0.2 泛泛 / 0.2-0.5 普通朋友同事 / 0.5-0.8 好朋友 / 0.8-1.0 至交家人；没说强度填 0.3
 - evidence 必须原样出现在用户原话中
-- closeness（0.0-1.0，用户表达的亲密程度）：
-  * 0.8-1.0：生死之交、发小、家人级别（"从小一起长大"、"最好的朋友"）
-  * 0.5-0.8：好朋友、经常来往（"我朋友"、"经常一起玩"）
-  * 0.2-0.5：普通朋友、同事、同学（"算是朋友"、"同事"）
-  * 0.0-0.2：泛泛之交、刚认识（"认识"、"见过几面"）
-  * 用户没说关系强度时填 0.3（默认普通朋友）
-- 示例：
-  用户「夏凛是我朋友」→
-  "relation_info": {{"action":"add","target_name":"夏凛","relation_type":"friend","confidence":0.9,"closeness":0.4,"evidence":"夏凛是我朋友"}}
-  用户「夏凛现在是我女朋友了」→
-  "relation_info": {{"action":"update","target_name":"夏凛","relation_type":"partner","confidence":0.9,"evidence":"夏凛现在是我女朋友了"}}
-  用户「夏凛不是我朋友了」→
-  "relation_info": {{"action":"invalidate","target_name":"夏凛","relation_type":"unknown","confidence":0.9,"evidence":"夏凛不是我朋友了"}}
-  用户「今天天气不错」→
-  "relation_info": null
+- 示例：用户「夏凛是我朋友」→ "relation_info": {{"action":"add","target_name":"夏凛","relation_type":"friend","confidence":0.9,"closeness":0.4,"evidence":"夏凛是我朋友"}}
 
-【mentioned_relations 判定】
-- 仅当用户消息提到**已知的其他用户**，且对该人有情感倾向时填写
-- 不是提到就填，必须是"有情感表达"（正面/负面），中性陈述不填
-- 每条格式：{{"name":"夏凛","sentiment":0.8}}
-- sentiment：-1.0 到 1.0
-  * 正面（"夏凛很好"、"夏凛带我去玩"）→ 0.5-1.0
-  * 负面（"夏凛好烦"、"夏凛老跟我抬杠"）→ -1.0 到 -0.5
-  * 轻微（"夏凛有点奇怪"）→ -0.4 到 -0.2
-- 没有提到人，或情感中性 → 填 []
-- 示例：
-  用户「夏凛今天带我去吃好吃的」→ "mentioned_relations": [{{"name":"夏凛","sentiment":0.8}}]
-  用户「夏凛最近老跟我抬杠」→ "mentioned_relations": [{{"name":"夏凛","sentiment":-0.6}}]
-  用户「夏凛今天在会上发言了」→ "mentioned_relations": []
-  用户「今天天气不错」→ "mentioned_relations": []  
-
+【mentioned_relations 判定】（仅提到已知用户且有情感倾向时填，否则 []）
+- 格式：[{{"name":"名字","sentiment":-1.0到1.0}}]
+- 正面 0.5-1.0，负面 -1.0 到 -0.5，中性不填
+- 示例：用户「夏凛今天带我去吃好吃的」→ "mentioned_relations": [{{"name":"夏凛","sentiment":0.8}}]
 """
 
 _COMMON_CONTEXT = """
@@ -173,17 +104,13 @@ _COMMON_CONTEXT = """
 STRONG_PROMPT = """用户这句话明确包含值得长期记住的内容。你的任务是把它**归一化转述**成记忆条目，不需要判断"值不值得记"。
 
 """ + _COMMON_CONTEXT + """
-""" + _COMMON_OUTPUT_SPEC + """
+{output_spec}
+
 【本模式要求】
 - 直接转述用户明确表达的事实
-- memory_layer 由内容性质决定，不要一律塞进 user：
-  * 关于人本身的稳定属性 → "user"
-  * 当前话题素材 / 设定 / 角色 / 情节 → "workspace"，item_type 按内容填
-  * 拿不准 → "workspace"（工作记忆可恢复，长期记忆清理代价高）
-  例：用户说"记住，绘星的设定是有行星" →
-      {{"memory_layer":"workspace","item_type":"setting","content":"绘星的设定是有行星","topic_hint":"绘星设定",...}}
-- 只有当这句话确实无法提取任何明确事实时，才输出 []
+- memory_layer 由内容性质决定：关于人本身的稳定属性 → user；当前话题素材 → workspace
 - evidence 必须原样出现在用户原话中
+- 确实无法提取任何明确事实时，才输出 []
 
 JSON："""
 
@@ -191,30 +118,13 @@ JSON："""
 NORMAL_PROMPT = """从用户说的话中判断：是否包含值得**长期记住**的信息？值得才提取。
 
 """ + _COMMON_CONTEXT + """
-""" + _COMMON_OUTPUT_SPEC + """
+{output_spec}
+
 【什么不输出（输出 []）】
 - 寒暄、问候、客套话
 - 用户对 AI 的提问
 - 一次性、没有长期价值的信息
 - 你自己对这次对话的即时反应
-
-【什么进 user_memories（memory_layer=user）】
-- 用户本人**稳定的**身份、喜好、习惯、长期目标、经历
-- 跨话题仍然成立的事实
-- 有明显情绪价值的状态（"我最近很焦虑"）
-- 用户**明确要求**记住的事
-
-【什么进 workspace（memory_layer=workspace）】
-- 用户当前正在创作、讨论、构思的**素材、设定、情节、角色**
-  （"绘星的设定是…""这个角色叫…""我在构思一个…""这个情节要…"）
-- 只对当前话题/项目有意义的临时想法、草稿、思路
-- 判断：这条信息只在这个项目/这段对话里成立吗？是 → workspace
-
-【判断准则】
-- 3 个月后还成立，且关于人本身 → user
-- 只在这个项目/这段对话里成立 → workspace
-- **拿不准 → workspace**（宁可进工作记忆，也不要污染长期记忆）
-- 寒暄、提问 → 不输出
 
 **宁可少记，不要多记。** 不确定时输出 []。
 
@@ -303,12 +213,39 @@ def _score_message(text: str) -> float:
     return score
 
 
+META_PATTERNS = [
+    "测试", "随便", "起个头", "试试",
+]
+
+_EMOTION_WORDS = [
+    "累", "开心", "难过", "烦", "压力", "焦虑", "困", "生气",
+    "高兴", "郁闷", "失落", "兴奋",
+]
+
+
 def _should_extract(text: str) -> tuple[bool, bool]:
     t = text.strip()
     if not t or not re.search(r"[\w\u4e00-\u9fff]", t):
         return False, False
+
+    has_self = "我" in t
+    has_strong = any(w in t for w in STRONG_TRIGGERS)
+    has_emotion = any(w in t for w in _EMOTION_WORDS)
+    has_meta = any(p in t for p in META_PATTERNS)
+    has_question = any(w in t for w in _QUESTION_WORDS)
+
+    # 元对话/指令类：含元模式，且没有任何个人信息信号 → 跳过
+    if has_meta and not has_self and not has_strong and not has_emotion:
+        print(f"[Memory] ⏭️ 元对话/指令类，跳过 | {t[:30]}", flush=True)
+        return False, False
+
+    # 纯询问：含疑问词，且不含“我”、不含强触发词、不含情绪词 → 跳过
+    if has_question and not has_self and not has_strong and not has_emotion:
+        print(f"[Memory] ⏭️ 纯询问，跳过 | {t[:30]}", flush=True)
+        return False, False
+
     score = _score_message(t)
-    strong = any(w in t for w in STRONG_TRIGGERS) or score >= THRESHOLD_STRONG
+    strong = has_strong or score >= THRESHOLD_STRONG
     print(f"[Memory] 🔍 score={score:.1f} strong={strong}", flush=True)
     if score < THRESHOLD_SKIP:
         print(f"[Memory] ⏭️ 低于阈值 {THRESHOLD_SKIP}，跳过", flush=True)
@@ -555,12 +492,17 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
 
     conn = database.get_conn()
     known = conn.execute("SELECT user_id, name FROM users WHERE name IS NOT NULL AND name != ''").fetchall()
-    known_users_text = "\n".join(f"- {r['name']}" for r in known if r["user_id"] != user_id) or "（无）"
+    known_users_text = "、".join(r["name"] for r in known if r["user_id"] != user_id) or "（无）"
     name_to_id = {r["name"]: r["user_id"] for r in known}
     name_to_id[current_user_name] = user_id
+    # 构建 relation spec 触发用的名字列表：排除 AI 自己和当前用户
+    relation_trigger_names = [
+        n for n, uid in name_to_id.items()
+        if n and len(n) >= 2 and uid != user_id and uid != "ai_self"
+    ]
 
     existing_text = ""
-    negation_words = ["不", "不再", "没有", "其实", "改成", "以前", "曾经"]
+    negation_words = ["不再", "不喜欢的", "改成", "其实是", "以前", "曾经", "不是"]
     if any(w in user_message for w in negation_words):
         candidates = vector_store.query_user_memories(
             user_message,
@@ -572,13 +514,27 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
         if lines:
             print(f"[Memory] 🔍 检索到 {len(lines)} 条可能冲突的记忆", flush=True)
 
+    # 按需拼装 spec：用户消息含已知人名时才带 relation 规则
+    output_spec = _SPEC_CORE
+    known_names = [n for n in name_to_id if n and len(n) >= 2]
+    if any(n in user_message for n in relation_trigger_names):
+        output_spec += _SPEC_RELATION
+        print(f"[Memory] 📎 注入 relation spec（命中人名: {relation_trigger_names}）", flush=True)
+
     template = STRONG_PROMPT if strong else NORMAL_PROMPT
     prompt = template.format(
         current_user_name=current_user_name,
         known_users=known_users_text,
         existing_memories=existing_text or "（无）",
         user_message=user_message,
+        output_spec=output_spec,
     )
+
+    # 临时加在 extract_and_store 的 prompt 拼装之后
+    print(f"[Memory] 📏 prompt 长度: {len(prompt)} 字", flush=True)
+    if existing_text:
+        print(f"[Memory] 📏 existing_memories: {len(existing_text)} 字", flush=True)
+    print(f"[Memory] 📏 spec 长度: {len(output_spec)} 字", flush=True)
 
     print(f"[Memory] 🤖 调用 LLM（{'strong' if strong else 'normal'} 模式）...", flush=True)
     try:
@@ -593,6 +549,20 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
         return
 
     items = _parse_json_array(raw)
+
+    # 埋点：存原始 prompt/response，供记忆提取模型训练
+    try:
+        database.insert_llm_trace(
+            task_type="extract",
+            model=type(provider).__name__,
+            prompt=prompt,
+            response=raw,
+            parsed_ok=1 if items else 0,
+            prompt_version="v1",
+        )
+    except Exception as e:
+        print(f"[Trace] ⚠️ 写入失败: {e}", flush=True)
+
     if not items:
         print(f"[Memory] ⏭️ LLM 判断无值得记的内容", flush=True)
         return
@@ -754,18 +724,39 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
                     expires_at = (datetime.now() + timedelta(days=days)).isoformat()
             except (TypeError, ValueError):
                 pass
-        # invalidate/update：先不删，等新记忆写入后标记 superseded
-        supersede_target = None
+        # invalidate/update：LLM 明确要取代旧记忆，跳过融合直接 insert + 标记
         if action in ("invalidate", "update") and target_id:
             row = conn.execute(
                 "SELECT memory_id, content FROM user_memories WHERE memory_id LIKE ?",
                 (f"{target_id}%",),
             ).fetchone()
             if row:
-                supersede_target = (row["memory_id"], action)
-                print(f"[Memory] 🔖 待标记失效: {row['content']}", flush=True)
+                old_id = row["memory_id"]
+                new_id = database.insert_user_memory(
+                    user_id=user_id,
+                    mem_type=mem_type,
+                    content=content,
+                    importance=importance,
+                    subject_id=subject_id,
+                    scope=scope,
+                    source_id=source_id,
+                    expires_at=expires_at,
+                )
+                database.mark_superseded(
+                    old_id, new_id=new_id,
+                    reason="contradict" if action == "invalidate" else "update",
+                )
+                vector_store.update_user_memory_metadata(old_id, {"superseded_by": new_id})
+                vector_store.add_user_memory(
+                    new_id, content, user_id,
+                    metadata={"subject_id": subject_id, "scope": scope,
+                              "source_id": source_id, "type": mem_type},
+                )
+                saved += 1
+                print(f"[Memory] 🔖 取代旧记忆: {row['content'][:30]} → {content[:50]}", flush=True)
+                continue
             else:
-                print(f"[Memory] ⚠️ 找不到目标记忆: {target_id}", flush=True)
+                print(f"[Memory] ⚠️ 找不到目标记忆: {target_id}，按 add 处理", flush=True)
 
         # ===== 检索候选：放宽到 0.25，允许多条一起整合 =====
         similar = vector_store.query_user_memories(
@@ -894,13 +885,6 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
             )
             continue
 
-        if candidates and min_dist < 0.35:
-            old_top = database.get_user_memory(candidates[0]["memory_id"])
-            if old_top:
-                conflict = await _llm_check_conflict(provider, old_top["content"], content)
-                if conflict:
-                    supersede_target = (old_top["memory_id"], "update")
-
         memory_id = database.insert_user_memory(
             user_id=user_id,
             mem_type=mem_type,
@@ -911,14 +895,6 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
             source_id=source_id,
             expires_at=expires_at,
         )
-
-        if supersede_target:
-            old_id, old_action = supersede_target
-            database.mark_superseded(
-                old_id, new_id=memory_id,
-                reason="contradict" if old_action == "invalidate" else "update",
-            )
-            vector_store.update_user_memory_metadata(old_id, {"superseded_by": memory_id})
 
         if mem_type == "fact" and subject_id == user_id and scope == "private":
             _maybe_update_user_name(user_id, content)

@@ -9,6 +9,33 @@ SCOPE_WEIGHT = {
     "shared": 0.85,
 }
 
+# 工作/创作相关词：命中才注入 workspace
+_WORK_KEYWORDS = [
+    "做", "写", "项目", "设定", "素材", "话题", "创作",
+    "构建", "设计", "规划", "开发", "实现", "方案", "代码",
+    "测试", "调试", "功能", "模块", "框架", "数据",
+]
+
+# 关系相关词：命中才注入关系段
+_RELATION_KEYWORDS = [
+    "朋友", "关系", "认识", "喜欢", "讨厌", "亲", "恋",
+    "家人", "同事", "同学", "对手", "敌人", "闺蜜",
+    "我们", "一起", "同伴", "对方", "他们", "她们",
+]
+
+
+def _get_known_names(current_user_id: str) -> list[str]:
+    """除当前用户和 AI 外的已知人名，用于判断 query 是否提到某人"""
+    try:
+        conn = database.get_conn()
+        rows = conn.execute(
+            "SELECT name FROM users WHERE name IS NOT NULL AND name != '' "
+            "AND user_id != ? AND user_id != 'ai_self'",
+            (current_user_id,),
+        ).fetchall()
+        return [r["name"] for r in rows if r["name"] and len(r["name"]) >= 2]
+    except Exception:
+        return []
 
 def _relative_time(created_at: str) -> str:
     try:
@@ -236,20 +263,28 @@ def build_memory_block(
     current_user_id: str,
     current_user_name: str = "对方",
     session_id: str = "",
+    max_total_chars: int = 1200,
 ) -> str:
     """
-    七段独立注入：
-      1. 关于用户的核心事实
-      2. 话题相关用户记忆
-      3. 你对这个人的理解（反思，importance ≥ 0.4）
-      4. 你学到的经验（行为）
-      5. 当前工作话题（workspace）
-      6. 你和他的关系（三维 + 他认识的人）
-      7. 近期对话（短期记忆）
+    按需七段注入：
+      1. 核心事实（永远）
+      2. 话题相关记忆（按 query 检索）
+      3. 对用户的理解（按 query 检索）
+      4. 学到的经验（按 query 检索）
+      5. 工作话题（query 含工作词才注入）
+      6. 关系状态（query 含人名或关系词才注入）
+      7. 短期记忆（不注入，ConversationStore.history 已覆盖）
     """
     parts = []
 
-    # 1. 核心事实
+    # 判断当前对话是否涉及工作/关系
+    need_workspace = any(k in query for k in _WORK_KEYWORDS)
+    known_names = _get_known_names(current_user_id)
+    has_known_name = any(n in query for n in known_names)
+    has_relation_word = any(k in query for k in _RELATION_KEYWORDS)
+    need_relation = has_known_name or has_relation_word
+
+    # 1. 核心事实（永远注入）
     core = database.get_core_memories(current_user_id, limit=5)
     if core:
         core_lines = "\n".join(
@@ -264,7 +299,6 @@ def build_memory_block(
         if m["memory_id"] not in core_ids
     ]
     if topic:
-        # 统一注入，每条带来源前缀（[你] 或 [夏凛·公开]）
         parts.append("【相关记忆】\n" + "\n".join(
             f"- [{_relative_time(m['created_at'])}] {m.get('prefix', '')} {m['content']}"
             for m in topic
@@ -284,21 +318,37 @@ def build_memory_block(
             f"- {b['content']}" for b in behaviors
         ))
 
-    # 5. 当前工作话题（workspace，按 user_id 严格隔离）
-    ws_block = workspace.get_workspace_block(current_user_id)
-    if ws_block:
-        parts.append(ws_block)
+    # 5. 工作话题（按需）
+    if need_workspace:
+        ws_block = workspace.get_workspace_block(current_user_id)
+        if ws_block:
+            parts.append(ws_block)
+    else:
+        print(f"[Retriever] ⏭️ 跳过工作话题（query 不含工作词）", flush=True)
 
-    # 6. 关系状态（AI ↔ 用户 + 该用户认识的人）
-    rel_block = relationship.get_relationship_block(current_user_id, current_user_name)
-    if rel_block:
-        parts.append(rel_block)
+    # 6. 关系状态（按需）
+    if need_relation:
+        rel_block = relationship.get_relationship_block(current_user_id, current_user_name)
+        if rel_block:
+            parts.append(rel_block)
+            reason = "命中人名" if has_known_name else "命中关系词"
+            print(f"[Retriever] 📎 注入关系段（{reason}）", flush=True)
+    else:
+        print(f"[Retriever] ⏭️ 跳过关系段（query 不含人名/关系词）", flush=True)
 
-    # 7. 短期记忆
-    short_term = _short_term_block(session_id, current_user_id)
-    if short_term:
-        parts.append(short_term)
+    # 7. 短期记忆：不再注入，ConversationStore.history 已覆盖最近 10 轮
+    #    如将来需要跨用户上下文，再加回来
 
     if not parts:
-        return ""      
-    return "\n\n" + "\n\n".join(parts) + "\n"
+        return ""
+
+    # 兜底：总长超过上限时从低优先级段开始删
+    while parts and sum(len(p) for p in parts) > max_total_chars:
+        removed = parts.pop()
+        print(f"[Retriever] ✂️ 截断低优先级段（{len(removed)} 字）", flush=True)
+
+    if not parts:
+        return ""
+    result = "\n\n" + "\n\n".join(parts) + "\n"
+    print(f"[Retriever] 📄 memory_block: {len(result)} 字 / {len(parts)} 段", flush=True)
+    return result
