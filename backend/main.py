@@ -99,6 +99,13 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             log(f"[Memory] ⚠️ ChromaDB 预热失败（首次聊天时会懒加载）: {e}")
 
+        try:
+            from core.semantic_judge import judge_injection
+            await asyncio.to_thread(judge_injection, "预热")
+            log("[Semantic] ✅ Ruhui 预热完成")
+        except Exception as e:
+            log(f"[Semantic] ⚠️ Ruhui 预热失败（首次聊天时会懒加载）: {e}")
+
     asyncio.create_task(_warmup())
 
     yield  # ← 应用运行中

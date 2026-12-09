@@ -3,25 +3,12 @@
 
 from datetime import datetime
 from . import database, vector_store, workspace, relationship
+from core.semantic_judge import judge_injection
 
 SCOPE_WEIGHT = {
     "private": 1.0,
     "shared": 0.85,
 }
-
-# 工作/创作相关词：命中才注入 workspace
-_WORK_KEYWORDS = [
-    "做", "写", "项目", "设定", "素材", "话题", "创作",
-    "构建", "设计", "规划", "开发", "实现", "方案", "代码",
-    "测试", "调试", "功能", "模块", "框架", "数据",
-]
-
-# 关系相关词：命中才注入关系段
-_RELATION_KEYWORDS = [
-    "朋友", "关系", "认识", "喜欢", "讨厌", "亲", "恋",
-    "家人", "同事", "同学", "对手", "敌人", "闺蜜",
-    "我们", "一起", "同伴", "对方", "他们", "她们",
-]
 
 
 def _get_known_names(current_user_id: str) -> list[str]:
@@ -33,9 +20,26 @@ def _get_known_names(current_user_id: str) -> list[str]:
             "AND user_id != ? AND user_id != 'ai_self'",
             (current_user_id,),
         ).fetchall()
-        return [r["name"] for r in rows if r["name"] and len(r["name"]) >= 2]
+        return [r["name"] for r in rows if r["name"]]
     except Exception:
         return []
+
+
+def _has_name_in_query(query: str, names: list[str]) -> bool:
+    """判断 query 是否提到某个名字。单字名字要求前后不是汉字，避免'凛冽'误匹配"""
+    import re
+    for name in names:
+        if not name:
+            continue
+        if len(name) >= 2:
+            if name in query:
+                return True
+        else:
+            # 单字名字：前后不能是汉字
+            pattern = rf"(?<![一-鿿]){re.escape(name)}(?![一-鿿])"
+            if re.search(pattern, query):
+                return True
+    return False
 
 def _relative_time(created_at: str) -> str:
     try:
@@ -113,6 +117,9 @@ def retrieve_user_memories(
             continue
         meta = database.get_user_memory(c["memory_id"])
         if not meta:
+            continue
+        # pending / superseded 不注入（pending 等后台融合，superseded 已被取代）
+        if meta.get("status", "consolidated") != "consolidated":
             continue
         scope = meta.get("scope") or "private"
         imp = meta.get("importance", 0.5)
@@ -196,27 +203,51 @@ def retrieve_reflections(query: str, current_user_id: str, top_k: int = 3) -> li
 
 
 # ========== AI 行为经验 ==========
-def retrieve_behaviors(query: str, top_k: int = 5) -> list[dict]:
-    """AI 通用的行为经验，不区分用户"""
-    candidates = vector_store.query_behaviors(query, top_k=top_k * 2)
+def retrieve_behaviors(query: str, current_user_id: str, top_k: int = 5) -> list[dict]:
+    """AI 行为经验，按触发者亲密度加权：自己触发的 1.0，别人触发的按 intimacy 打折"""
+    intimacy = relationship.get_intimacy(current_user_id)  # 0-100
+    weight = intimacy / 100.0
+
+    candidates = vector_store.query_behaviors(query, top_k=top_k * 3)
     if not candidates:
         return []
 
     result = []
+    conn = database.get_conn()
     for c in candidates:
         similarity = 1.0 - c["distance"]
         if similarity < 0.3:
             continue
-        conn = database.get_conn()
         row = conn.execute(
-            "SELECT * FROM ai_behaviors WHERE behavior_id = ?", (c["memory_id"],)
+            "SELECT behavior_id, content, importance, source, triggered_by FROM ai_behaviors "
+            "WHERE behavior_id = ?",
+            (c["memory_id"],),
         ).fetchone()
         if not row:
             continue
-        result.append(dict(row))
-        if len(result) >= top_k:
-            break
-    return result
+
+        triggered_by = row["triggered_by"] or "ai_self"
+        if triggered_by == current_user_id:
+            weight_score = 1.0
+        elif triggered_by == "ai_self":
+            weight_score = 0.7
+        else:
+            weight_score = 0.3 * weight
+            if weight_score < 0.1:
+                continue  # 亲密度太低，不参考别人的偏好
+
+        score = similarity * weight_score
+        result.append({
+            "behavior_id": row["behavior_id"],
+            "content": row["content"],
+            "importance": row["importance"],
+            "source": row["source"],
+            "triggered_by": triggered_by,
+            "score": score,
+        })
+
+    result.sort(key=lambda x: x["score"], reverse=True)
+    return result[:top_k]
 
 
 # ========== 短期记忆 ==========
@@ -266,23 +297,33 @@ def build_memory_block(
     max_total_chars: int = 1200,
 ) -> str:
     """
-    按需七段注入：
-      1. 核心事实（永远）
-      2. 话题相关记忆（按 query 检索）
-      3. 对用户的理解（按 query 检索）
-      4. 学到的经验（按 query 检索）
-      5. 工作话题（query 含工作词才注入）
-      6. 关系状态（query 含人名或关系词才注入）
-      7. 短期记忆（不注入，ConversationStore.history 已覆盖）
+    按需注入：组装层，不碰概率、不碰阈值。
     """
+    from core.semantic_judge import judge_injection
+    from .injection_controller import select_injection
+
     parts = []
 
-    # 判断当前对话是否涉及工作/关系
-    need_workspace = any(k in query for k in _WORK_KEYWORDS)
+    # 语义信号
+    sem = judge_injection(query)
     known_names = _get_known_names(current_user_id)
-    has_known_name = any(n in query for n in known_names)
-    has_relation_word = any(k in query for k in _RELATION_KEYWORDS)
-    need_relation = has_known_name or has_relation_word
+    has_known_name = _has_name_in_query(query, known_names)
+
+    # 注入决策（纯规则，在 injection_controller 里）
+    decision = select_injection(sem, has_known_name)
+
+    need_workspace = decision["inject_workspace"]
+    need_relation = decision["inject_relation"]
+
+    print(
+        f"[Retriever] 🧠 sem: work={sem.get('work_prob', 0):.2f} "
+        f"relation={sem.get('relation_prob', 0):.2f} "
+        f"command={sem.get('command_prob', 0):.2f} "
+        f"| decision: ws={need_workspace} rel={need_relation} "
+        f"(ws_score={decision['work_score']:.2f}, rel_score={decision['relation_score']:.2f}) "
+        f"known_name={has_known_name}",
+        flush=True,
+    )
 
     # 1. 核心事实（永远注入）
     core = database.get_core_memories(current_user_id, limit=5)
@@ -312,7 +353,7 @@ def build_memory_block(
         ))
 
     # 4. AI 学到的经验
-    behaviors = retrieve_behaviors(query)
+    behaviors = retrieve_behaviors(query, current_user_id)
     if behaviors:
         parts.append("【你从过往学到的经验】\n" + "\n".join(
             f"- {b['content']}" for b in behaviors
@@ -324,17 +365,17 @@ def build_memory_block(
         if ws_block:
             parts.append(ws_block)
     else:
-        print(f"[Retriever] ⏭️ 跳过工作话题（query 不含工作词）", flush=True)
+        print(f"[Retriever] ⏭️ 跳过工作话题（ws_score={decision['work_score']:.2f} < 0.4）", flush=True)
 
     # 6. 关系状态（按需）
     if need_relation:
         rel_block = relationship.get_relationship_block(current_user_id, current_user_name)
         if rel_block:
             parts.append(rel_block)
-            reason = "命中人名" if has_known_name else "命中关系词"
+            reason = "命中人名" if has_known_name else f"rel_score={decision['relation_score']:.2f}"
             print(f"[Retriever] 📎 注入关系段（{reason}）", flush=True)
     else:
-        print(f"[Retriever] ⏭️ 跳过关系段（query 不含人名/关系词）", flush=True)
+        print(f"[Retriever] ⏭️ 跳过关系段（rel_score={decision['relation_score']:.2f} < 0.4）", flush=True)
 
     # 7. 短期记忆：不再注入，ConversationStore.history 已覆盖最近 10 轮
     #    如将来需要跨用户上下文，再加回来

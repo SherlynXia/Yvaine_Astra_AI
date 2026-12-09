@@ -289,20 +289,20 @@ def _parse_json_array(text: str) -> list:
     print(f"[Memory] ❌ JSON 无法补全，LLM 原始输出: {text[start:][:200]}", flush=True)
     return []
 
-async def _llm_merge(provider: LLMProvider, old_content: str, new_content: str) -> str | None:
-    """LLM 重写合并。失败返回 None，调用方降级为追加。"""
-    try:
-        raw = await provider.chat(
-            [{"role": "user", "content": _MERGE_PROMPT.format(old=old_content, new=new_content)}],
-            temperature=0.2,
-        )
-        merged = (raw or "").strip().strip('"').strip("「」").strip()
-        if not merged or len(merged) < 5:
-            return None
-        return merged[:120]
-    except Exception as e:
-        print(f"[Memory] ⚠️ LLM 合并失败: {e}", flush=True)
-        return None
+# async def _llm_merge(provider: LLMProvider, old_content: str, new_content: str) -> str | None:
+#     """LLM 重写合并。失败返回 None，调用方降级为追加。"""
+#     try:
+#         raw = await provider.chat(
+#             [{"role": "user", "content": _MERGE_PROMPT.format(old=old_content, new=new_content)}],
+#             temperature=0.2,
+#         )
+#         merged = (raw or "").strip().strip('"').strip("「」").strip()
+#         if not merged or len(merged) < 5:
+#             return None
+#         return merged[:120]
+#     except Exception as e:
+#         print(f"[Memory] ⚠️ LLM 合并失败: {e}", flush=True)
+#         return None
 
 async def _llm_consolidate(
     provider: LLMProvider,
@@ -355,6 +355,14 @@ def _daily_count(user_id: str) -> int:
     ).fetchone()
     return row[0] if row else 0
 
+
+def _name_in_text(name: str, text: str) -> bool:
+    """判断名字是否出现在文本中。单字名字要求前后不是汉字，避免'凛冽'误匹配"""
+    if not name or not text:
+        return False
+    if len(name) >= 2:
+        return name in text
+    return bool(re.search(rf"(?<![一-鿿]){re.escape(name)}(?![一-鿿])", text))
 
 def _adjust_importance(mem_type: str, llm_imp: float, strong: bool) -> float:
     caps = {"emotion": 0.6, "event": 0.8, "fact": 0.95}
@@ -426,7 +434,7 @@ async def reflect_on_self(provider: LLMProvider, user_id: str, user_name: str, u
         if similar and similar[0]["distance"] < 0.15:
             print(f"[Memory] ⏭️ 行为经验重复，跳过", flush=True)
             continue
-        bid = database.insert_behavior("ai_self", content, imp, source="user_feedback")
+        bid = database.insert_behavior("ai_self", content, imp, source="user_feedback", triggered_by=user_id)
         vector_store.add_behavior(bid, content, source="user_feedback")
         print(f"[Memory] 🪞 行为经验: imp={imp:.2f} | {content}", flush=True)
 
@@ -468,7 +476,7 @@ async def self_review(provider: LLMProvider, user_id: str, user_name: str, recen
         similar = vector_store.query_behaviors(content, top_k=1)
         if similar and similar[0]["distance"] < 0.15:
             continue
-        bid = database.insert_behavior("ai_self", content, imp, source="self_review")
+        bid = database.insert_behavior("ai_self", content, imp, source="self_review", triggered_by=user_id)
         vector_store.add_behavior(bid, content, source="self_review")
         saved += 1
         print(f"[Memory] 🔍 自我认识: imp={imp:.2f} | {content}", flush=True)
@@ -498,7 +506,7 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
     # 构建 relation spec 触发用的名字列表：排除 AI 自己和当前用户
     relation_trigger_names = [
         n for n, uid in name_to_id.items()
-        if n and len(n) >= 2 and uid != user_id and uid != "ai_self"
+        if n and uid != user_id and uid != "ai_self"
     ]
 
     existing_text = ""
@@ -514,10 +522,8 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
         if lines:
             print(f"[Memory] 🔍 检索到 {len(lines)} 条可能冲突的记忆", flush=True)
 
-    # 按需拼装 spec：用户消息含已知人名时才带 relation 规则
     output_spec = _SPEC_CORE
-    known_names = [n for n in name_to_id if n and len(n) >= 2]
-    if any(n in user_message for n in relation_trigger_names):
+    if any(_name_in_text(n, user_message) for n in relation_trigger_names):
         output_spec += _SPEC_RELATION
         print(f"[Memory] 📎 注入 relation spec（命中人名: {relation_trigger_names}）", flush=True)
 
@@ -758,7 +764,7 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
             else:
                 print(f"[Memory] ⚠️ 找不到目标记忆: {target_id}，按 add 处理", flush=True)
 
-        # ===== 检索候选：放宽到 0.25，允许多条一起整合 =====
+        # ===== 检索候选：只标 pending，不调 LLM（融合交后台） =====
         similar = vector_store.query_user_memories(
             content,
             where={"$and": [{"subject_id": subject_id}, {"scope": scope}]},
@@ -766,125 +772,22 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
         )
         candidates = [
             c for c in similar
-            if c["metadata"].get("type") == mem_type and c["distance"] < 0.25
+            if c["metadata"].get("type") == mem_type
+            and c["distance"] < 0.15
+            and c["metadata"].get("status", "consolidated") == "consolidated"
         ]
         candidates.sort(key=lambda c: c["distance"])
 
-        if candidates:
-            min_dist = candidates[0]["distance"]
-
-            # ---- 多条相近：删旧 → LLM 综合 → insert 新 ----
-            if len(candidates) >= 2:
-                old_contents = []
-                old_expires = []
-                for c in candidates:
-                    old = database.get_user_memory(c["memory_id"])
-                    if old:
-                        old_contents.append(old["content"])
-                        if old.get("expires_at"):
-                            old_expires.append(old["expires_at"])
-
-                merged = await _llm_consolidate(provider, old_contents, content)
-
-                if merged:
-                    # 删除旧记忆（sqlite + chroma）
-                    for c in candidates:
-                        conn.execute(
-                            "DELETE FROM user_memories WHERE memory_id = ?",
-                            (c["memory_id"],),
-                        )
-                        vector_store.delete_user_memory(c["memory_id"])
-                    conn.commit()
-
-                    # 取最晚的过期时间
-                    final_expires = expires_at
-                    if old_expires:
-                        latest_old = max(old_expires)
-                        if not final_expires or latest_old > final_expires:
-                            final_expires = latest_old
-
-                    new_id = database.insert_user_memory(
-                        user_id=user_id,
-                        mem_type=mem_type,
-                        content=merged,
-                        importance=importance,
-                        subject_id=subject_id,
-                        scope=scope,
-                        source_id=source_id,
-                        expires_at=final_expires,
-                    )
-                    vector_store.add_user_memory(
-                        new_id, merged, user_id,
-                        metadata={
-                            "subject_id": subject_id,
-                            "scope": scope,
-                            "source_id": source_id,
-                            "type": mem_type,
-                        },
-                    )
-                    saved += 1
-                    print(
-                        f"[Memory] 🔀 多条整合: {len(candidates)} 条 → {merged[:50]}",
-                        flush=True,
-                    )
-                    continue
-
-                # LLM 失败降级：追加到最近一条，不删其余
-                old = database.get_user_memory(candidates[0]["memory_id"])
-                if old and content not in old["content"]:
-                    fallback = old["content"] + "；" + content
-                    database.update_memory_content(candidates[0]["memory_id"], fallback)
-                    vector_store.update_user_memory(candidates[0]["memory_id"], fallback)
-                    print(f"[Memory] 🔀 多条整合降级追加: {fallback[:80]}", flush=True)
-                database.touch_user_memory(candidates[0]["memory_id"])
-                continue
-
-            # ---- 单条候选 ----
-            dist = min_dist
-            existing_id = candidates[0]["memory_id"]
-
-            # 完全相同：只 touch
-            if dist < 0.08:
-                database.touch_user_memory(existing_id)
-                print(f"[Memory] ⏭️ 跳过: 完全相同 (dist={dist:.3f})", flush=True)
-                continue
-
-            # 相近：LLM 重写合并 + 强化
-            old = database.get_user_memory(existing_id)
-            if old and content not in old["content"]:
-                merged = await _llm_merge(provider, old["content"], content)
-                if merged and merged != old["content"]:
-                    database.update_memory_content(existing_id, merged)
-                    vector_store.update_user_memory(existing_id, merged)
-                    print(
-                        f"[Memory] 🔀 LLM 合并: {old['content'][:30]} + "
-                        f"{content[:30]} → {merged[:50]}",
-                        flush=True,
-                    )
-                else:
-                    fallback = old["content"] + "；" + content
-                    database.update_memory_content(existing_id, fallback)
-                    vector_store.update_user_memory(existing_id, fallback)
-                    print(f"[Memory] 🔀 追加(降级): {fallback[:80]}", flush=True)
-
-            if expires_at:
-                old_exp = old.get("expires_at") if old else None
-                if not old_exp or old_exp < expires_at:
-                    conn.execute(
-                        "UPDATE user_memories SET expires_at = ? WHERE memory_id = ?",
-                        (expires_at, existing_id),
-                    )
-                    conn.commit()
-
-            old_imp, new_imp = database.reinforce_user_memory(
-                existing_id, delta=0.1, reset_decay=True
-            )
+        # 完全相同：只 touch
+        if candidates and candidates[0]["distance"] < 0.08:
+            database.touch_user_memory(candidates[0]["memory_id"])
             print(
-                f"[Memory] 📈 强化: {old_imp:.2f} → {new_imp:.2f} (dist={dist:.3f})",
+                f"[Memory] ⏭️ 跳过: 完全相同 (dist={candidates[0]['distance']:.3f})",
                 flush=True,
             )
             continue
 
+        # 写新记忆（consolidated，立即可用）
         memory_id = database.insert_user_memory(
             user_id=user_id,
             mem_type=mem_type,
@@ -894,24 +797,45 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
             scope=scope,
             source_id=source_id,
             expires_at=expires_at,
+            status="consolidated",
         )
+        vector_store.add_user_memory(
+            memory_id, content, user_id,
+            metadata={
+                "subject_id": subject_id, "scope": scope,
+                "source_id": source_id, "type": mem_type,
+                "status": "consolidated",
+            },
+        )
+
+        # 相近旧记忆标 pending，等后台融合
+        if candidates:
+            for c in candidates:
+                database.mark_pending_consolidate(c["memory_id"], new_id=memory_id)
+                vector_store.update_user_memory_metadata(
+                    c["memory_id"],
+                    {"status": "pending_consolidate", "pending_new_id": memory_id},
+                )
+            print(
+                f"[Memory] ⏳ 标 pending: {len(candidates)} 条旧记忆等后台融合",
+                flush=True,
+            )
 
         if mem_type == "fact" and subject_id == user_id and scope == "private":
             _maybe_update_user_name(user_id, content)
 
-        # 用户写入私密记忆 → intimacy +1
         if scope == "private" and subject_id == user_id:
             try:
                 relationship.bump_private_intimacy(user_id)
             except Exception as e:
                 print(f"[Memory] ⚠️ intimacy 更新失败: {e}", flush=True)
 
-        vector_store.add_user_memory(
-            memory_id, content, user_id,
-            metadata={"subject_id": subject_id, "scope": scope, "source_id": source_id, "type": mem_type},
-        )
         saved += 1
-        print(f"[Memory] 💾 记住: [{mem_type}] subject={subject_id[:8]} scope={scope} imp={importance:.2f} | {content}", flush=True)
+        print(
+            f"[Memory] 💾 记住: [{mem_type}] subject={subject_id[:8]} "
+            f"scope={scope} imp={importance:.2f} | {content}",
+            flush=True,
+        )
 
     print(
         f"[Memory] ✅ 本轮新增: user_memories {saved} 条 / workspace {saved_ws} 条",

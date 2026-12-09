@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime
 from . import database, vector_store
 from .reflection import generate_reflections
+from .extractor import _llm_consolidate
 
 # 只对 user_memories 生效
 TYPE_TTL_DAYS = {
@@ -115,7 +116,84 @@ def run_lifecycle_once() -> dict:
     decayed = solidify_decay()
     return {"deleted": deleted, "decayed": decayed, "purged": purged, "expired": len(expired_ids)}
 
+async def process_consolidation_queue(provider) -> dict:
+    """后台融合：扫 pending_consolidate，按 pending_new_id 分组，逐组 LLM 综合"""
+    pending = database.list_pending_consolidate()
+    if not pending:
+        return {"groups": 0, "merged": 0, "recovered": 0}
 
+    # 按 pending_new_id 分组
+    groups: dict[str, list[dict]] = {}
+    for row in pending:
+        new_id = row["pending_new_id"]
+        groups.setdefault(new_id, []).append(row)
+
+    merged_count = 0
+    recovered_count = 0
+
+    for new_id, olds in groups.items():
+        new_mem = database.get_user_memory(new_id)
+        if not new_mem:
+            # 新记忆不在了，旧记忆恢复
+            for old in olds:
+                database.set_status(old["memory_id"], "consolidated")
+                vector_store.update_user_memory_metadata(
+                    old["memory_id"], {"status": "consolidated"}
+                )
+            recovered_count += len(olds)
+            continue
+
+        old_contents = [o["content"] for o in olds]
+        # 去掉和新记忆完全相同的内容，避免 LLM 做无用功
+        old_contents = [c for c in old_contents if c and c != new_mem["content"]]
+        if not old_contents:
+            for old in olds:
+                database.mark_superseded(
+                    old["memory_id"], new_id=new_id, reason="duplicate"
+                )
+                vector_store.update_user_memory_metadata(
+                    old["memory_id"],
+                    {"status": "superseded", "superseded_by": new_id},
+                )
+            merged_count += 1
+            continue
+
+        merged = await _llm_consolidate(provider, old_contents, new_mem["content"])
+
+        if merged and merged != new_mem["content"]:
+            database.update_memory_content(new_id, merged)
+            vector_store.update_user_memory(new_id, merged)
+            for old in olds:
+                database.mark_superseded(
+                    old["memory_id"], new_id=new_id, reason="consolidate"
+                )
+                vector_store.update_user_memory_metadata(
+                    old["memory_id"],
+                    {"status": "superseded", "superseded_by": new_id},
+                )
+            merged_count += 1
+            print(
+                f"[Consolidate] 🔀 合并 {len(olds)} 条 → {merged[:50]}",
+                flush=True,
+            )
+        else:
+            # LLM 失败，旧记忆恢复
+            for old in olds:
+                database.set_status(old["memory_id"], "consolidated")
+                vector_store.update_user_memory_metadata(
+                    old["memory_id"], {"status": "consolidated"}
+                )
+            recovered_count += len(olds)
+            print(
+                f"[Consolidate] ⚠️ 合并失败，{len(olds)} 条恢复 consolidated",
+                flush=True,
+            )
+
+    print(
+        f"[Consolidate] ✅ 本轮: {len(groups)} 组，合并 {merged_count}，恢复 {recovered_count}",
+        flush=True,
+    )
+    return {"groups": len(groups), "merged": merged_count, "recovered": recovered_count}
 async def lifecycle_loop(provider, interval_hours: float = 6.0):
     await asyncio.sleep(60)
 
@@ -133,6 +211,12 @@ async def lifecycle_loop(provider, interval_hours: float = 6.0):
                     f"过期 {result['expired']}，归档话题 {result.get('archived_topics', 0)}",
                     flush=True,
                 )
+
+            # 后台融合
+            try:
+                await process_consolidation_queue(provider)
+            except Exception as e:
+                print(f"[Consolidate] ⚠️ 融合队列失败: {e}", flush=True)
 
             # 每轮都尝试反思，should_reflect 内部按「自上次反思后的新增量」判断，天然幂等
             users = database.get_conn().execute(

@@ -15,6 +15,7 @@
 | LLM 对话 | DeepSeek API（默认 `deepseek-flash`）/ 本地 Ollama，流式输出 |
 | TTS 语音 | 火山引擎豆包语音合成 2.0（双向流式 + phoneme） |
 | 记忆系统 | SQLite 十二表 + ChromaDB 四 collection（bge-small-zh-v1.5 本地加载） |
+| 语义判断 | Ruhui 0.8B LLM 后端（本地加载），输出工作/关系/指令三类校准概率 |
 
 ---
 
@@ -28,7 +29,8 @@ Yvaine_Astra_AI/
 │   ├── .env / .env.example
 │   ├── core/
 │   │   ├── chat_service.py         # 编排层：记忆 + LLM + 情绪 + 动作
-│   │   └── action_parser.py        # 流式剥离 () 中的动作描写
+│   │   ├── action_parser.py        # 流式剥离 () 中的动作描写
+│   │   └── semantic_judge.py       # Ruhui 语义判断（工作/关系/指令概率）
 │   ├── llm/                        # 🤖 LLM 层
 │   │   ├── base.py                 # LLMProvider 接口（含 chat_stream）
 │   │   ├── ollama_provider.py
@@ -46,6 +48,7 @@ Yvaine_Astra_AI/
 │   │   ├── extractor.py            # 事实提取 + memory_layer 分流 + 关系抽取
 │   │   ├── reflection.py           # 用户规律反思（含衰减/强化）
 │   │   ├── retriever.py            # 六段按需检索：核心事实/相关/理解/经验/工作话题/关系
+│   │   ├── injection_controller.py # 注入控制器：纯规则，消费语义信号 + 人名，决定注入哪些段
 │   │   ├── lifecycle.py            # TTL + 衰减 + 话题归档 + 反思调度
 │   │   ├── workspace.py            # 工作记忆：话题匹配 + 素材写入 + 归档
 │   │   ├── relationship.py         # 关系网：AI↔用户三维 + 用户↔用户融合 + 隐私梯度
@@ -460,6 +463,26 @@ ChatMessage {
 - `save_auto_candidate`（每轮对话结束，`main.py` 的 `ws_chat` 里调用）→ `entropy.compute_entropy_score()` 打分，**所有对话都入库**（`value_tier` 记录 `high`/`medium`/`low`），人工救回时直接 `UPDATE manual_rating`，无需补插
 - `save_feedback`（人工 👍/👎）→ 按 `message_id` upsert：已有自动行 `UPDATE manual_rating`，无行 `INSERT`（**不接关系网 trust**，独立数据）
 
+#### 语义判断（Ruhui）
+
+`core/semantic_judge.py` 加载 Ruhui 0.8B LLM 后端，对当前 query 输出三个校准概率：
+
+| 维度 | 用途 |
+|---|---|
+| `work_prob` | 是否在聊工作/项目/创作 |
+| `relation_prob` | 是否在聊人际关系/情感 |
+| `command_prob` | 是否在发起指令/请求 |
+
+`injection_controller.select_injection` 消费这三个概率 + 人名命中信号，纯规则计算：
+
+- `work_score = work_prob − command_prob × 0.3`，`≥ 0.4` 注入工作话题
+- `relation_score = relation_prob + 人名命中 × 0.3 − command_prob × 0.3`，`≥ 0.4` 注入关系段
+
+单字名字（如“凛”）要求前后非汉字才算命中，避免“凛冽”误匹配。
+
+实测延迟 500–700ms（CPU），首次加载 1–2 秒。
+
+
 #### 记忆融合（`user_memories`）
 
 写入前检索同 `subject_id` + `scope` + `type` 的相近候选（`top_k=5`）：
@@ -471,7 +494,11 @@ ChatMessage {
 | `0.08 ≤ dist < 0.25`，≥2 条候选 | 删除旧记忆 → LLM 综合（`_llm_consolidate`）→ 写入一条新记忆 |
 | `dist ≥ 0.25` | 作为新记忆插入 |
 
-LLM 调用失败 → 降级为追加（`旧内容；新内容`），不丢内容。
+**融合异步化**：在线写入只写新记忆 + 标旧记忆 `status='pending_consolidate'`，不调 LLM。`lifecycle_loop` 每 6 小时扫 `pending_consolidate`，按 `pending_new_id` 分组，逐组调 `_llm_consolidate` 合并，旧记忆 `status='superseded'`，不硬删。
+
+`status` 取值：`consolidated`（可注入）/ `pending_consolidate`（等后台融合，不注入）/ `superseded`（已取代，不注入）。
+
+LLM 调用失败 → 旧记忆恢复 `consolidated`，不丢内容。
 
 #### 衰减规则（仅 `user_memories`）
 
@@ -840,6 +867,8 @@ ai_reflections / ai_behaviors：不衰减、不删
 - 主动发言（`proactive/loop.py`，让"明天提醒"类事件真正兑现）
 - 聊天房间语义（`session_id` 升级为 `room_id`，多用户共享对话；`_short_term_block` 按条件恢复）
 - `ai_behaviors` 关系加权（别人触发的经验按当前用户亲密度打折，避免对所有人一刀切）
+- `utterance_type` 五类（陈述/偏好/指令/指代旧话题/闲聊），用 Ruhui `choice` 原语
+- `llm_traces` 补 `message_id` + `summarize` / `conflict` 两类埋点
 - 关键词判断 → 意图分类器（需要标注 200+ 条，训一个小模型替换 `_WORK_KEYWORDS` / `_RELATION_KEYWORDS`）
 - `collect.py` + `questions.json` 知识数据采集（bare profile）
 - workspace 跨用户协作（`subject_ids` 共享）

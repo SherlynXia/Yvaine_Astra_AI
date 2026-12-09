@@ -191,6 +191,16 @@ def _init_tables():
         "VALUES ('ai_self', '渊鸢', ?, ?)",
         (_now(), _now()),
     )
+
+    # 迁移：ai_behaviors 加 triggered_by
+    try:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(ai_behaviors)").fetchall()]
+        if "triggered_by" not in cols:
+            conn.execute("ALTER TABLE ai_behaviors ADD COLUMN triggered_by TEXT DEFAULT 'ai_self'")
+            print("[Memory] 🔧 迁移：ai_behaviors 新增 triggered_by 列", flush=True)
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 triggered_by 失败: {e}", flush=True)
+
     # 迁移：为旧库补 expires_at 列
     try:
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(user_memories)").fetchall()]
@@ -212,6 +222,22 @@ def _init_tables():
                 print(f"[Memory] 🔧 迁移：user_user_relationships 新增 {col} 列", flush=True)
     except Exception as e:
         print(f"[Memory] ⚠️ 迁移 user_user_relationships 失败: {e}", flush=True)
+
+    # 迁移：user_memories 加 status 字段
+    try:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(user_memories)").fetchall()]
+        if "status" not in cols:
+            conn.execute(
+                "ALTER TABLE user_memories ADD COLUMN status TEXT DEFAULT 'consolidated'"
+            )
+            print("[Memory] 🔧 迁移：user_memories 新增 status 列", flush=True)
+        if "pending_new_id" not in cols:
+            conn.execute(
+                "ALTER TABLE user_memories ADD COLUMN pending_new_id TEXT DEFAULT NULL"
+            )
+            print("[Memory] 🔧 迁移：user_memories 新增 pending_new_id 列", flush=True)
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 status / pending_new_id 失败: {e}", flush=True)
 
     try:
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(user_memories)").fetchall()]
@@ -260,6 +286,7 @@ def insert_user_memory(
     scope: str = "private",
     source_id: str | None = None,
     expires_at: str | None = None,
+    status: str = "consolidated",
 ) -> str:
     conn = get_conn()
     mid = str(uuid.uuid4())
@@ -267,10 +294,11 @@ def insert_user_memory(
     conn.execute(
         """INSERT INTO user_memories
            (memory_id, user_id, subject_id, type, content, scope, source_id,
-            importance, created_at, last_accessed, access_count, decay_applied_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+            importance, created_at, last_accessed, access_count, decay_applied_at,
+            expires_at, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
         (mid, user_id, subject_id or user_id, mem_type, content, scope,
-         source_id or user_id, importance, now, now, now, expires_at),
+         source_id or user_id, importance, now, now, now, expires_at, status),
     )
     conn.commit()
     return mid
@@ -305,6 +333,7 @@ def get_core_memories(user_id: str, limit: int = 5) -> list[dict]:
     rows = conn.execute(
         "SELECT memory_id, content, importance, scope, subject_id, created_at FROM user_memories "
         "WHERE user_id = ? AND type = 'fact' AND importance >= 0.6 "
+        "AND status = 'consolidated' "
         "ORDER BY importance DESC, created_at DESC LIMIT ?",
         (user_id, limit),
     ).fetchall()
@@ -361,11 +390,41 @@ def mark_superseded(memory_id: str, new_id: str, reason: str = "update") -> None
     conn = get_conn()
     conn.execute(
         "UPDATE user_memories SET superseded_by = ?, supersede_reason = ?, "
+        "status = 'superseded', pending_new_id = NULL, "
         "importance = MAX(0.1, importance * 0.5) WHERE memory_id = ?",
         (new_id, reason, memory_id),
     )
     conn.commit()
 
+def mark_pending_consolidate(memory_id: str, new_id: str) -> None:
+    """在线写入发现相近旧记忆时，标旧记忆 pending，等后台融合"""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE user_memories SET status = 'pending_consolidate', pending_new_id = ? "
+        "WHERE memory_id = ?",
+        (new_id, memory_id),
+    )
+    conn.commit()
+
+
+def set_status(memory_id: str, status: str) -> None:
+    """通用状态变更（后台融合失败时恢复 consolidated）"""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE user_memories SET status = ?, pending_new_id = NULL WHERE memory_id = ?",
+        (status, memory_id),
+    )
+    conn.commit()
+
+
+def list_pending_consolidate() -> list[dict]:
+    """后台融合任务：拿所有 pending_consolidate 的旧记忆"""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT memory_id, user_id, subject_id, type, content, importance, pending_new_id "
+        "FROM user_memories WHERE status = 'pending_consolidate' AND pending_new_id IS NOT NULL"
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 def list_active_user_memories(user_id: str, limit: int = 100) -> list[dict]:
     conn = get_conn()
@@ -446,14 +505,16 @@ def update_reflection_content(reflection_id: str, content: str, evidence_ids: st
 
 # ========== AI 行为经验 ==========
 
-def insert_behavior(user_id: str, content: str, importance: float = 0.7, source: str = "user_feedback") -> str:
+def insert_behavior(user_id: str, content: str, importance: float = 0.7,
+                    source: str = "user_feedback", triggered_by: str = "ai_self") -> str:
     conn = get_conn()
     bid = str(uuid.uuid4())
     now = _now()
     conn.execute(
-        "INSERT INTO ai_behaviors (behavior_id, user_id, content, importance, source, created_at, last_accessed, access_count) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-        (bid, user_id, content, importance, source, now, now),
+        "INSERT INTO ai_behaviors "
+        "(behavior_id, user_id, content, importance, source, triggered_by, created_at, last_accessed, access_count) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        (bid, user_id, content, importance, source, triggered_by, now, now),
     )
     conn.commit()
     return bid
