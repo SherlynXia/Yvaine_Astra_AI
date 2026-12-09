@@ -4,6 +4,7 @@
 from datetime import datetime
 from . import database, vector_store, workspace, relationship
 from core.semantic_judge import judge_injection
+from .name_match import has_any_name
 
 SCOPE_WEIGHT = {
     "private": 1.0,
@@ -26,20 +27,8 @@ def _get_known_names(current_user_id: str) -> list[str]:
 
 
 def _has_name_in_query(query: str, names: list[str]) -> bool:
-    """判断 query 是否提到某个名字。单字名字要求前后不是汉字，避免'凛冽'误匹配"""
-    import re
-    for name in names:
-        if not name:
-            continue
-        if len(name) >= 2:
-            if name in query:
-                return True
-        else:
-            # 单字名字：前后不能是汉字
-            pattern = rf"(?<![一-鿿]){re.escape(name)}(?![一-鿿])"
-            if re.search(pattern, query):
-                return True
-    return False
+    """长名字优先占位，短名字跳过重叠区间"""
+    return has_any_name(query, names)
 
 def _relative_time(created_at: str) -> str:
     try:
@@ -377,8 +366,24 @@ def build_memory_block(
     else:
         print(f"[Retriever] ⏭️ 跳过关系段（rel_score={decision['relation_score']:.2f} < 0.4）", flush=True)
 
-    # 7. 短期记忆：不再注入，ConversationStore.history 已覆盖最近 10 轮
-    #    如将来需要跨用户上下文，再加回来
+    # 7. 短期记忆：多用户房间才注入，单人 session 省 token
+    try:
+        conn = database.get_conn()
+        user_count = conn.execute(
+            "SELECT COUNT(DISTINCT user_id) FROM conversation_history "
+            "WHERE session_id = ? AND created_at > datetime('now', '-3 days')",
+            (session_id,),
+        ).fetchone()[0]
+    except Exception:
+        user_count = 0
+
+    if user_count >= 2:
+        short_term = _short_term_block(session_id, current_user_id, max_chars=500)
+        if short_term:
+            parts.append(short_term)
+            print(f"[Retriever] 📎 注入短期记忆（多用户房间，{user_count} 人）", flush=True)
+    elif user_count == 1:
+        print(f"[Retriever] ⏭️ 跳过短期记忆（单用户 session）", flush=True)
 
     if not parts:
         return ""

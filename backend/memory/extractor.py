@@ -6,6 +6,7 @@ import re
 from datetime import date
 from . import database, vector_store, workspace, relationship
 from llm.base import LLMProvider
+from .name_match import match_names_in_text
 
 # ========== 权重表 ==========
 POSITIVE_WEIGHTS = {
@@ -356,13 +357,6 @@ def _daily_count(user_id: str) -> int:
     return row[0] if row else 0
 
 
-def _name_in_text(name: str, text: str) -> bool:
-    """判断名字是否出现在文本中。单字名字要求前后不是汉字，避免'凛冽'误匹配"""
-    if not name or not text:
-        return False
-    if len(name) >= 2:
-        return name in text
-    return bool(re.search(rf"(?<![一-鿿]){re.escape(name)}(?![一-鿿])", text))
 
 def _adjust_importance(mem_type: str, llm_imp: float, strong: bool) -> float:
     caps = {"emotion": 0.6, "event": 0.8, "fact": 0.95}
@@ -523,9 +517,10 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
             print(f"[Memory] 🔍 检索到 {len(lines)} 条可能冲突的记忆", flush=True)
 
     output_spec = _SPEC_CORE
-    if any(_name_in_text(n, user_message) for n in relation_trigger_names):
+    matched_names = match_names_in_text(user_message, relation_trigger_names)
+    if matched_names:
         output_spec += _SPEC_RELATION
-        print(f"[Memory] 📎 注入 relation spec（命中人名: {relation_trigger_names}）", flush=True)
+        print(f"[Memory] 📎 注入 relation spec（命中人名: {matched_names}）", flush=True)
 
     template = STRONG_PROMPT if strong else NORMAL_PROMPT
     prompt = template.format(
