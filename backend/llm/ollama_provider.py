@@ -12,24 +12,21 @@ class OllamaProvider(LLMProvider):
         self.temperature = temperature
         print(f"[LLM] 🦙 OllamaProvider: model={model}", flush=True)
 
-    async def chat(self, messages: list[dict], temperature: float | None = None) -> str:
+    async def chat(self, messages: list[dict], temperature: float | None = None, max_tokens: int | None = None) -> str:
         result = ""
-        async for chunk in self.chat_stream(messages, temperature=temperature):
+        async for chunk in self.chat_stream(messages, temperature=temperature, max_tokens=max_tokens):
             result += chunk
         return result
 
-    async def chat_stream(self, messages: list[dict], temperature: float | None = None) -> AsyncIterator[str]:
+    async def chat_stream(self, messages: list[dict], temperature: float | None = None, max_tokens: int | None = None) -> AsyncIterator[str]:
         temp = temperature if temperature is not None else self.temperature
-        # 优先 /api/chat 流式
         try:
-            async for content in self._stream_via_chat(messages, temp):
+            async for content in self._stream_via_chat(messages, temp, max_tokens):
                 yield content
             return
         except Exception as e:
             print(f"[LLM] /api/chat 流式失败，回退 generate: {e}", flush=True)
-
-        # 回退 /api/generate 流式
-        async for chunk in self._stream_via_generate(messages):
+        async for chunk in self._stream_via_generate(messages, max_tokens):
             yield chunk
 
     async def _stream_via_chat(self, messages: list[dict], temp: float) -> AsyncIterator[str]:
@@ -55,7 +52,7 @@ class OllamaProvider(LLMProvider):
                     if done:
                         return
 
-    def _build_chat_payload(self, messages: list[dict], temp: float) -> dict:
+    def _build_chat_payload(self, messages: list[dict], temp: float, max_tokens: int | None = None) -> dict:
         """构建 /api/chat 接口的流式请求体。
 
         :param messages: 对话消息列表
@@ -66,7 +63,10 @@ class OllamaProvider(LLMProvider):
             "model": self.model,
             "messages": messages,
             "stream": True,
-            "options": {"temperature": temp, "num_predict": 500},
+            "options": {
+                "temperature": temp,
+                "num_predict": max_tokens if max_tokens is not None else 500,
+            },
         }
 
     @staticmethod

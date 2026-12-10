@@ -181,6 +181,7 @@ def _init_tables():
             response       TEXT NOT NULL,
             parsed_ok      INTEGER DEFAULT 1,
             prompt_version TEXT DEFAULT 'v1',
+            message_id     TEXT DEFAULT '',
             created_at     TEXT NOT NULL
         );
 
@@ -250,6 +251,15 @@ def _init_tables():
                 print(f"[Memory] 🔧 迁移：user_memories 新增 {col} 列", flush=True)
     except Exception as e:
         print(f"[Memory] ⚠️ 迁移 supersede 字段失败: {e}", flush=True)
+
+    # 迁移：llm_traces 加 message_id
+    try:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(llm_traces)").fetchall()]
+        if "message_id" not in cols:
+            conn.execute("ALTER TABLE llm_traces ADD COLUMN message_id TEXT DEFAULT ''")
+            print("[Memory] 🔧 迁移：llm_traces 新增 message_id 列", flush=True)
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 llm_traces.message_id 失败: {e}", flush=True)
 
     conn.commit()
 
@@ -610,13 +620,14 @@ def insert_llm_trace(
     response: str,
     parsed_ok: int = 1,
     prompt_version: str = "v1",
+    message_id: str = "",
 ) -> None:
     conn = get_conn()
     conn.execute(
         "INSERT INTO llm_traces "
-        "(task_type, model, prompt, response, parsed_ok, prompt_version, created_at) "
-        "VALUES (?,?,?,?,?,?,?)",
-        (task_type, model, prompt, response, parsed_ok, prompt_version, _now()),
+        "(task_type, model, prompt, response, parsed_ok, prompt_version, message_id, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (task_type, model, prompt, response, parsed_ok, prompt_version, message_id, _now()),
     )
     conn.commit()
 

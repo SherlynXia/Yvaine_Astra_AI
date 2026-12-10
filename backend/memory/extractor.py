@@ -1,19 +1,21 @@
 # backend/memory/extractor.py
 """从对话中提取记忆：权重预筛 → LLM 判断/转述 → 验证 → 分流写入 user_memories / ai_behaviors"""
 
+import asyncio
 import json
 import re
-from datetime import date
+from datetime import date, datetime
 from . import database, vector_store, workspace, relationship
 from llm.base import LLMProvider
 from .name_match import match_names_in_text
+from .time_parser import parse_time_hint
 
 # ========== 权重表 ==========
 POSITIVE_WEIGHTS = {
     "我叫": 5, "我是": 5, "我喜欢": 5, "我不喜欢": 5, "我讨厌": 5,
     "记住": 5, "别忘": 5, "重要": 4,
     "我的": 3, "习惯": 3, "擅长": 3, "在学": 3, "在做": 3, "在写": 3,
-    "今天": 2, "昨天": 2, "完成了": 2, "失败了": 2, "发生了": 2, "明天": 2,
+    "今天": 1, "昨天": 1, "完成了": 2, "失败了": 2, "发生了": 2, "明天": 1,
     "朋友": 2, "同事": 2, "家人": 2,
     "累": 2, "开心": 2, "难过": 2, "烦": 2, "压力": 2,
     "焦虑": 2, "困": 2, "生气": 2, "高兴": 2, "郁闷": 2,
@@ -40,7 +42,7 @@ SELF_REFLECT_TRIGGERS = [
 _QUESTION_WORDS = [
     "什么", "怎么", "为什么", "哪", "谁", "如何", "多少", "几",
     "是不是", "能不能", "可不可以", "有没有", "对不对", "好不好",
-    "干嘛", "干啥", "吗", "呢",
+    "干嘛", "干啥", "吗", "嘛", "呢", "呀", "了嘛", "了没",
 ]
 
 THRESHOLD_SKIP = 1.0
@@ -54,7 +56,7 @@ _SPEC_CORE = """
 action(add|invalidate|update), memory_layer(user|workspace), type(fact|event|emotion),
 content(一句话), subject_name(当前说话人或'self'), scope(private|shared),
 evidence(原话片段), target_memory_id(invalidate/update 时填), importance(0-1),
-expires_in_days(event 时填天数:今天=1/这周末=7/下个月=30),
+expires_at_hint(event 时有时间表达才填，原样提取:"12月12日"/"明天"/"下周三"/"月底"，没有时间表达填 null),
 item_type(workspace 时填:setting/character/plot/idea/draft),
 topic_hint(15字内), relation_info(声明关系时填), mentioned_relations(提到已知用户且有情感时填)
 
@@ -69,7 +71,7 @@ topic_hint(15字内), relation_info(声明关系时填), mentioned_relations(提
 
 【scope】private 本人隐私（情绪/敏感经历/第三方私密）/ shared 场景内可见（爱好/公开身份/关系）
 
-【action】add 新内容 / invalidate 明确否定旧记忆 / update 修正旧记忆
+【action】add 新内容 / invalidate 明确否定旧记忆 / update 修正旧记忆的任何字段——内容、时间、类型。target_memory_id 从【已有记忆】里选
 """
 
 _SPEC_RELATION = """
@@ -88,6 +90,8 @@ _SPEC_RELATION = """
 """
 
 _COMMON_CONTEXT = """
+【当前时间】{current_time}
+
 【当前说话人】
 名字：{current_user_name}
 （"我"指的就是这个人）
@@ -203,7 +207,7 @@ def _score_message(text: str) -> float:
         score -= 1.0
     else:
         score += 1.0
-    if "我" in t:
+    if re.search(r"(?<!们)我(?!们)", t):
         score += 1.0
     for word, w in POSITIVE_WEIGHTS.items():
         if word in t:
@@ -216,6 +220,7 @@ def _score_message(text: str) -> float:
 
 META_PATTERNS = [
     "测试", "随便", "起个头", "试试",
+    "说说", "讲讲", "聊了什么", "聊过什么", "聊过啥",
 ]
 
 _EMOTION_WORDS = [
@@ -229,7 +234,7 @@ def _should_extract(text: str) -> tuple[bool, bool]:
     if not t or not re.search(r"[\w\u4e00-\u9fff]", t):
         return False, False
 
-    has_self = "我" in t
+    has_self = bool(re.search(r"(?<!们)我(?!们)", t))
     has_strong = any(w in t for w in STRONG_TRIGGERS)
     has_emotion = any(w in t for w in _EMOTION_WORDS)
     has_meta = any(p in t for p in META_PATTERNS)
@@ -322,9 +327,23 @@ async def _llm_consolidate(
     )
     try:
         raw = await provider.chat(
-            [{"role": "user", "content": prompt}], temperature=0.2
+            [{"role": "user", "content": prompt}], temperature=0.2, max_tokens=300
         )
         merged = (raw or "").strip().strip('"').strip("「」").strip()
+
+        try:
+            database.insert_llm_trace(
+                task_type="summarize",
+                model=type(provider).__name__,
+                prompt=prompt,
+                response=raw or "",
+                parsed_ok=1 if merged and len(merged) >= 5 else 0,
+                prompt_version="v1",
+                message_id="",
+            )
+        except Exception as e:
+            print(f"[Trace] ⚠️ summarize 埋点失败: {e}", flush=True)
+
         if not merged or len(merged) < 5:
             return None
         return merged[:120]
@@ -332,17 +351,6 @@ async def _llm_consolidate(
         print(f"[Memory] ⚠️ 多条整合 LLM 失败: {e}", flush=True)
         return None
 
-async def _llm_check_conflict(provider, old_content: str, new_content: str) -> bool:
-    prompt = (
-        "判断下面两条记忆是否矛盾（同一件事，新旧说法不能同时成立）。\n"
-        f"旧：{old_content}\n新：{new_content}\n"
-        "只回答 yes 或 no。"
-    )
-    try:
-        raw = await provider.chat([{"role": "user", "content": prompt}], temperature=0.1)
-        return "yes" in (raw or "").lower()
-    except Exception:
-        return False
 
 def _daily_count(user_id: str) -> int:
     from datetime import timedelta
@@ -400,7 +408,7 @@ async def reflect_on_self(provider: LLMProvider, user_id: str, user_name: str, u
     print(f"[Memory] 🪞 触发被动反思", flush=True)
     prompt = _SELF_REFLECT_PROMPT.format(user_name=user_name, user_message=user_message, ai_reply=ai_reply[:300])
     try:
-        raw = await provider.chat([{"role": "user", "content": prompt}], temperature=0.4)
+        raw = await provider.chat([{"role": "user", "content": prompt}], temperature=0.4, max_tokens=500)
         print(f"[Memory] 🪞 反思 LLM 返回: {raw[:300]!r}", flush=True)
     except Exception as e:
         print(f"[Memory] ⚠️ 被动反思失败: {e}", flush=True)
@@ -443,7 +451,7 @@ async def self_review(provider: LLMProvider, user_id: str, user_name: str, recen
     prompt = _SELF_REVIEW_PROMPT.format(user_name=user_name, recent_dialogue=dialogue_text)
     print(f"[Memory] 🔍 主动回看...", flush=True)
     try:
-        raw = await provider.chat([{"role": "user", "content": prompt}], temperature=0.5)
+        raw = await provider.chat([{"role": "user", "content": prompt}], temperature=0.5, max_tokens=500)
         print(f"[Memory] 🔍 回看 LLM 返回: {raw[:300]!r}", flush=True)
     except Exception as e:
         print(f"[Memory] ⚠️ 主动回看失败: {e}", flush=True)
@@ -478,7 +486,7 @@ async def self_review(provider: LLMProvider, user_id: str, user_name: str, recen
 
 
 # ========== 主函数（事实提取，写 user_memories） ==========
-async def extract_and_store(provider: LLMProvider, user_id: str, user_message: str, ai_reply: str = ""):
+async def extract_and_store(provider: LLMProvider, user_id: str, user_message: str, ai_reply: str = "", message_id: str = ""):
     print(f"[Memory] 🔍 extract_and_store 被调用", flush=True)
 
     should, strong = _should_extract(user_message)
@@ -503,18 +511,26 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
         if n and uid != user_id and uid != "ai_self"
     ]
 
+    # 每轮检索相似旧记忆，给 LLM 判断 ADD / UPDATE / RECONCILE 提供依据
     existing_text = ""
-    negation_words = ["不再", "不喜欢的", "改成", "其实是", "以前", "曾经", "不是"]
-    if any(w in user_message for w in negation_words):
-        candidates = vector_store.query_user_memories(
-            user_message,
-            where={"$and": [{"subject_id": user_id}, {"scope": "private"}]},
-            top_k=3,
-        )
-        lines = [f"[{c['memory_id']}] {c['content']}" for c in candidates if c["distance"] < 0.6]
-        existing_text = "\n".join(lines)
-        if lines:
-            print(f"[Memory] 🔍 检索到 {len(lines)} 条可能冲突的记忆", flush=True)
+    candidates = vector_store.query_user_memories(
+        user_message,
+        where={"$and": [{"subject_id": user_id}, {"scope": "private"}]},
+        top_k=3,
+    )
+    lines = []
+    for c in candidates:
+        if c["distance"] >= 0.6:
+            continue
+        meta = database.get_user_memory(c["memory_id"])
+        expires = meta.get("expires_at") if meta else None
+        line = f"[{c['memory_id']}] {c['content']}"
+        if expires:
+            line += f"（到期: {expires[:10]}）"
+        lines.append(line)
+    existing_text = "\n".join(lines)
+    if lines:
+        print(f"[Memory] 🔍 检索到 {len(lines)} 条相关旧记忆", flush=True)
 
     output_spec = _SPEC_CORE
     matched_names = match_names_in_text(user_message, relation_trigger_names)
@@ -529,6 +545,7 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
         existing_memories=existing_text or "（无）",
         user_message=user_message,
         output_spec=output_spec,
+        current_time=datetime.now().strftime("%Y-%m-%d %H:%M，周" + "一二三四五六日"[datetime.now().weekday()]),
     )
 
     # 临时加在 extract_and_store 的 prompt 拼装之后
@@ -538,15 +555,27 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
     print(f"[Memory] 📏 spec 长度: {len(output_spec)} 字", flush=True)
 
     print(f"[Memory] 🤖 调用 LLM（{'strong' if strong else 'normal'} 模式）...", flush=True)
-    try:
-        raw = await provider.chat([{"role": "user", "content": prompt}], temperature=0.3)
-        print(f"[Memory] 🤖 LLM 返回: {raw[:400]!r}", flush=True)
-    except Exception as e:
-        print(f"[Memory] ⚠️ 提取调用失败: {e}", flush=True)
-        return
+    raw = ""
+    for attempt in range(3):
+        try:
+            raw = await provider.chat(
+                [{"role": "user", "content": prompt}],
+                temperature=0.3,
+                max_tokens=1500,
+            )
+        except Exception as e:
+            print(f"[Memory] ⚠️ 提取调用失败（第 {attempt+1} 次）: {e}", flush=True)
+            raw = ""
+        if raw and raw.strip():
+            break
+        if attempt < 2:
+            print(f"[Memory] 🔄 LLM 返回空（第 {attempt+1} 次），1.5s 后重试", flush=True)
+            await asyncio.sleep(1.5)
+
+    print(f"[Memory] 🤖 LLM 返回: {raw[:400]!r}", flush=True)
 
     if not raw or not raw.strip():
-        print(f"[Memory] ⚠️ LLM 返回空，跳过", flush=True)
+        print(f"[Memory] ❌ 3 次重试仍返回空，跳过本条", flush=True)
         return
 
     items = _parse_json_array(raw)
@@ -559,7 +588,8 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
             prompt=prompt,
             response=raw,
             parsed_ok=1 if items else 0,
-            prompt_version="v1",
+            prompt_version="v3",
+            message_id=message_id,
         )
     except Exception as e:
         print(f"[Trace] ⚠️ 写入失败: {e}", flush=True)
@@ -715,16 +745,17 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
 
         importance = _adjust_importance(mem_type, llm_imp, strong)
         # 解析过期时间
+        
+
         expires_at = None
-        raw_days = item.get("expires_in_days")
-        if raw_days is not None:
-            try:
-                days = float(raw_days)
-                if days > 0:
-                    from datetime import datetime, timedelta
-                    expires_at = (datetime.now() + timedelta(days=days)).isoformat()
-            except (TypeError, ValueError):
-                pass
+        if mem_type == "event":
+            hint = item.get("expires_at_hint")
+            if hint and isinstance(hint, str):
+                expires_at = parse_time_hint(hint)
+                if expires_at:
+                    print(f"[Memory] 🕐 时间解析: {hint!r} → {expires_at[:10]}", flush=True)
+                else:
+                    print(f"[Memory] ⚠️ 时间表达解析失败: {hint!r}", flush=True)
         # invalidate/update：LLM 明确要取代旧记忆，跳过融合直接 insert + 标记
         if action in ("invalidate", "update") and target_id:
             row = conn.execute(

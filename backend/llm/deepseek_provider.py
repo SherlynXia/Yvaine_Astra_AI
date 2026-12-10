@@ -12,13 +12,13 @@ class DeepSeekProvider(LLMProvider):
         self.temperature = temperature
         print(f"[LLM] 🐋 DeepSeekProvider: model={model}", flush=True)
 
-    async def chat(self, messages: list[dict], temperature: float | None = None) -> str:
+    async def chat(self, messages: list[dict], temperature: float | None = None, max_tokens: int | None = None) -> str:
         result = ""
-        async for chunk in self.chat_stream(messages, temperature=temperature):
+        async for chunk in self.chat_stream(messages, temperature=temperature, max_tokens=max_tokens):
             result += chunk
         return result
 
-    async def chat_stream(self, messages: list[dict], temperature: float | None = None) -> AsyncIterator[str]:
+    async def chat_stream(self, messages: list[dict], temperature: float | None = None, max_tokens: int | None = None) -> AsyncIterator[str]:
         temp = temperature if temperature is not None else self.temperature
         timeout = httpx.Timeout(60.0, read=None)
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -33,7 +33,7 @@ class DeepSeekProvider(LLMProvider):
                     "model": self.model,
                     "messages": messages,
                     "temperature": temp,
-                    "max_tokens": 1500,
+                    "max_tokens": max_tokens if max_tokens is not None else 1500,
                     "stream": True,
                 },
             ) as resp:

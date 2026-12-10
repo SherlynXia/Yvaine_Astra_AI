@@ -176,7 +176,7 @@ class ChatService:
         cls._relation_pending.pop(session_id, None)
 
     @classmethod
-    def _post_turn_tasks(cls, session_id: str, user_id: str, user_name: str, user_message: str, reply: str) -> None:
+    def _post_turn_tasks(cls, session_id: str, user_id: str, user_name: str, user_message: str, reply: str, message_id: str = "") -> None:
         """对话结束后的统一收尾"""
         # 1. 检查上一轮 pending 是否被回答
         pending = cls._relation_pending.get(session_id)
@@ -203,7 +203,9 @@ class ChatService:
 
         # 4. 异步任务：串行执行，避免并发触发 API 限流
         asyncio.create_task(
-            cls._run_tool_tasks(user_id, user_name, user_message, reply)
+            extractor.extract_and_store(
+                cls._tool_provider, user_id, user_message, reply, message_id=message_id
+            )
         )
 
     @classmethod
@@ -231,6 +233,7 @@ class ChatService:
     async def chat(cls, user_message: str, session_id: str = "") -> tuple:
         if not session_id:
             session_id = str(uuid.uuid4())
+        message_id = str(uuid.uuid4())
 
         if cls._chat_provider is None:
             return "抱歉，我的大脑暂时离线了...", "难过", session_id
@@ -264,16 +267,18 @@ class ChatService:
         emotion = parser.emotion or "冷静"
         conv.add("assistant", reply)
 
-        cls._post_turn_tasks(session_id, user_id, user_name, user_message, reply)
+        cls._post_turn_tasks(session_id, user_id, user_name, user_message, reply, message_id=message_id)
 
         return reply, emotion, session_id
 
     # ========== 流式对话（核心） ==========
 
     @classmethod
-    async def chat_stream(cls, user_message: str, session_id: str = ""):
+    async def chat_stream(cls, user_message: str, session_id: str = "", message_id: str = ""):
         if not session_id:
             session_id = str(uuid.uuid4())
+        if not message_id:
+            message_id = str(uuid.uuid4())
 
         if cls._chat_provider is None:
             text = "抱歉，我的大脑暂时离线了..."
@@ -322,7 +327,7 @@ class ChatService:
         full_clean = ""
 
         try:
-            async for chunk in cls._chat_provider.chat_stream(conv.get_messages()):
+            async for chunk in cls._chat_provider.chat_stream(conv.get_messages(), max_tokens=800):
                 clean, acts = parser.feed(chunk)
                 for a in acts:
                     tag = map_action_to_live2d(a)
@@ -352,7 +357,7 @@ class ChatService:
         emotion = parser.emotion or "冷静"
         conv.add("assistant", reply)
 
-        cls._post_turn_tasks(session_id, user_id, user_name, user_message, reply)
+        cls._post_turn_tasks(session_id, user_id, user_name, user_message, reply, message_id=message_id)
 
         yield {
             "type": "final",

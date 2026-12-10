@@ -234,7 +234,7 @@ async def ws_chat(ws: WebSocket):
             actions: list[str] = []
             message_id = str(uuid.uuid4())
 
-            async for event in ChatService.chat_stream(user_text, session_id):
+            async for event in ChatService.chat_stream(user_text, session_id, message_id=message_id):
                 if event["type"] == "chunk":
                     sentences.extend(sentence_buf.feed(event["text"]))
                 elif event["type"] == "final":

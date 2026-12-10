@@ -119,6 +119,7 @@ def run_lifecycle_once() -> dict:
 async def process_consolidation_queue(provider) -> dict:
     """后台融合：扫 pending_consolidate，按 pending_new_id 分组，逐组 LLM 综合"""
     pending = database.list_pending_consolidate()
+    print(f"[Consolidate] 🔍 队列扫描: {len(pending)} 条 pending", flush=True)
     if not pending:
         return {"groups": 0, "merged": 0, "recovered": 0}
 

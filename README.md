@@ -49,6 +49,8 @@ Yvaine_Astra_AI/
 │   │   ├── reflection.py           # 用户规律反思（含衰减/强化）
 │   │   ├── retriever.py            # 六段按需检索：核心事实/相关/理解/经验/工作话题/关系
 │   │   ├── injection_controller.py # 注入控制器：纯规则，消费语义信号 + 人名，决定注入哪些段
+│   │   ├── name_match.py           # 名字匹配：长名字优先占位，短名字跳过重叠区间
+│   │   ├── time_parser.py          # 中文时间表达 → 绝对日期
 │   │   ├── lifecycle.py            # TTL + 衰减 + 话题归档 + 反思调度
 │   │   ├── workspace.py            # 工作记忆：话题匹配 + 素材写入 + 归档
 │   │   ├── relationship.py         # 关系网：AI↔用户三维 + 用户↔用户融合 + 隐私梯度
@@ -396,11 +398,14 @@ ChatMessage {
 | :--- | :--- |
 | `short_term.py` | `ConversationStore`：本次连接内的 `history` + `summaries`（内存，断开即清） |
 | `summarizer.py` | 溢出窗口对话 → LLM 摘要 → 追加进 `conv.summaries`（不落库） |
-| `database.py` | SQLite 十一表 CRUD + 迁移 |
+| `database.py` | SQLite 十二表 CRUD + 迁移 |
 | `vector_store.py` | ChromaDB 四 collection 读写（含 workspace_items） |
 | `extractor.py` | 事实提取 → `user_memories`（含相近融合：单条 LLM 合并 / 多条整合重写）；`memory_layer` 分流到 workspace；`mentioned_relations` 观察；被动反思 → `ai_behaviors` |
 | `reflection.py` | 用户规律反思 → `ai_reflections`，含衰减/强化（C 方案） |
-| `retriever.py` | 七段检索：核心事实 / 相关记忆 / 对用户的理解 / 学到的经验 / 工作话题 / 关系 / 短期记忆 |
+| `retriever.py` | 六段按需检索：核心事实 / 相关记忆 / 对用户的理解 / 学到的经验 / 工作话题 / 关系 |
+| `injection_controller.py` | 纯规则注入决策：消费 Ruhui 概率 + 人名信号，决定注入哪几段 |
+| `name_match.py` | 名字匹配：长名字优先占位，解决"凛"/"夏凛"包含关系 |
+| `time_parser.py` | 中文时间表达 → 绝对日期，LLM 只识别不计算 |
 | `lifecycle.py` | TTL + 衰减（仅 user_memories）+ 话题归档 + 反思调度 |
 | `workspace.py` | 工作记忆：话题匹配（LLM）+ 素材去重 + TTL 归档 + pending 迁移 |
 | `relationship.py` | 关系网：三维更新 + 融合逻辑 + 隐私梯度 + AI 观察信号 |
@@ -438,7 +443,7 @@ ChatMessage {
 | `relation_claims` | `claimant_id`, `target_id`, `relation_type`, `stated_closeness` | 单方声明（多对多，融合前） |
 | `conversation_history` | `session_id`, `user_id`, `role` | 短期记忆逐字 |
 | `feedback` | `manual_rating`, `entropy_score`, `value_tier`, `prompt_profile`, `user_message`, `ai_reply` | 训练数据源（自动熵筛 + 人工评价，所有对话入库） |
-| `llm_traces` | `task_type`, `model`, `prompt`, `response`, `parsed_ok`, `prompt_version` | 结构化任务调用记录，供训练记忆提取模型 |
+| `llm_traces` | `task_type`, `model`, `prompt`, `response`, `parsed_ok`, `prompt_version`, `message_id` | 结构化任务调用记录，供训练记忆提取模型；`message_id` 关联 `feedback` |
 
 #### ChromaDB 四 collection
 
@@ -478,27 +483,36 @@ ChatMessage {
 - `work_score = work_prob − command_prob × 0.3`，`≥ 0.4` 注入工作话题
 - `relation_score = relation_prob + 人名命中 × 0.3 − command_prob × 0.3`，`≥ 0.4` 注入关系段
 
-单字名字（如“凛”）要求前后非汉字才算命中，避免“凛冽”误匹配。
+名字匹配走 `name_match.py`：长名字优先占位，短名字跳过被占用的区间。关系网里有"凛"和"夏凛"时，"夏凛最近"只命中"夏凛"，"我和凛"只命中"凛"，"凛和夏凛"两个都命中。
 
 实测延迟 500–700ms（CPU），首次加载 1–2 秒。
+
+#### 时间解析（`time_parser`）
+
+LLM 只负责识别时间表达并原样输出（`expires_at_hint`），计算交给函数：
+
+- `parse_time_hint("今天下午2点")` → `2026-12-10T14:00`
+- `parse_time_hint("今天中午11点40")` → `2026-12-10T11:40`
+- `parse_time_hint("12月12日")` → `2026-12-12T00:00`
+- 支持：今天/明天/后天/N天后/下周X/N月X日/月底/下月初，带具体时间（下午2点、中午11点40）
+- 解析失败或时间已过 → 返回 `None`，`expires_at` 为空
+
+只有 `type='event'` 才解析 `expires_at`，`fact`/`emotion` 一律 NULL。
 
 
 #### 记忆融合（`user_memories`）
 
-写入前检索同 `subject_id` + `scope` + `type` 的相近候选（`top_k=5`）：
+**在线写入**：发现同 `subject_id` + `scope` + `type` 的相近候选（`dist < 0.15`）时，写新记忆（`status='consolidated'`），旧记忆标 `status='pending_consolidate'` + `pending_new_id=新记忆ID`，**不调 LLM**。
 
-| distance | 行为 |
-| :--- | :--- |
-| `dist < 0.08` | 完全相同 → 只 touch，不新增 |
-| `0.08 ≤ dist < 0.25`，仅 1 条候选 | LLM 重写合并（`_llm_merge`）→ 更新旧记忆 + 强化 importance |
-| `0.08 ≤ dist < 0.25`，≥2 条候选 | 删除旧记忆 → LLM 综合（`_llm_consolidate`）→ 写入一条新记忆 |
-| `dist ≥ 0.25` | 作为新记忆插入 |
+**后台融合**：`lifecycle_loop` 每 6 小时扫 `pending_consolidate`，按 `pending_new_id` 分组，逐组调 `_llm_consolidate` 合并：
 
-**融合异步化**：在线写入只写新记忆 + 标旧记忆 `status='pending_consolidate'`，不调 LLM。`lifecycle_loop` 每 6 小时扫 `pending_consolidate`，按 `pending_new_id` 分组，逐组调 `_llm_consolidate` 合并，旧记忆 `status='superseded'`，不硬删。
+- 合并成功 → 新记忆 content 覆盖成综合版本，旧记忆 `status='superseded'`，`superseded_by=新ID`
+- 合并失败 → 旧记忆恢复 `status='consolidated'`，不丢内容
 
 `status` 取值：`consolidated`（可注入）/ `pending_consolidate`（等后台融合，不注入）/ `superseded`（已取代，不注入）。
 
-LLM 调用失败 → 旧记忆恢复 `consolidated`，不丢内容。
+**`update` / `invalidate` 路径**：LLM 明确输出 `action="update"` + `target_memory_id` 时，跳过融合候选检索，直接写新记忆 + 旧记忆 `status='superseded'`，在线完成，不等后台。
+
 
 #### 衰减规则（仅 `user_memories`）
 
@@ -525,8 +539,10 @@ LLM 调用失败 → 旧记忆恢复 `consolidated`，不丢内容。
 
 #### 短期记忆
 
-- 当前状态：`build_memory_block` 不再注入 `conversation_history`，由 `ConversationStore.history` 覆盖最近 10 轮
-- 保留 `_short_term_block` 函数，等“多用户房间”语义落地后按条件恢复（见待办）
+- 触发：`build_memory_block` 查当前 `session_id` 最近 3 天有几个不同 `user_id`
+- `user_count ≥ 2`（多用户房间）→ 注入 `_short_term_block`，`max_chars=500`，AI 能看到其他人的对话
+- `user_count = 1`（单人）→ 跳过，由 `ConversationStore.history` 覆盖最近 10 轮
+- 不落库，`conversation_history` 3 天清理
 
 #### 长期记忆：工作记忆（workspace）
 
@@ -660,6 +676,20 @@ python backend/memory_cli.py list-nearby --threshold 0.25  # 列出相近记忆�
 
 ---
 
+### 6.5 LLM 调用参数
+
+`LLMProvider.chat` / `chat_stream` 支持 `max_tokens` 参数，按调用点分开：
+
+| 调用点 | `max_tokens` | 理由 |
+|---|---|---|
+| `chat_stream`（对话） | 800 | 回复 100–300 字，800 足够 |
+| `extract_and_store`（提取） | 1500 | JSON 多字段，需要较大空间 |
+| `reflect_on_self` / `self_review`（反思） | 500 | 1–2 条行为经验 |
+| `_llm_consolidate`（融合） | 300 | 一句合并结果 |
+
+`extract_and_store` 空返回时重试 3 次，间隔 1.5 秒，3 次仍空则跳过。
+
+
 ### 7. Personality（人格设定）
 
 #### `personality/system_prompt.txt`
@@ -746,7 +776,8 @@ pnpm run tauri dev
     │   ├── ai_reflections：你对这个人的理解（importance ≥ 0.4，按 query 检索）
     │   ├── ai_behaviors：你从过往学到的经验（按 query 检索）
     │   ├── workspace：当前工作话题（query 含工作词才注入）
-    │   └── relationship：你和他的关系（query 含人名/关系词才注入）
+    │   ├── relationship：你和他的关系（query 含人名/关系词才注入）
+    │   └── conversation_history：多用户房间时注入最近 3 天跨用户对话（500 字）
     ├── 记忆提取分流：
     │   ├── user_memories：关于人的稳定信息
     │   ├── workspace：当前项目素材
@@ -764,6 +795,7 @@ pnpm run tauri dev
     ├── relationship.try_auto_detect_relation → relation_claims（"X 是我朋友"）
     ├── extractor.extract_and_store → user_memories / workspace / relation_claims
     ├── extractor.reflect_on_self → ai_behaviors（用户评价触发）
+    ├── llm_traces 埋点：extract（每轮）/ summarize（后台融合时）
     ├── feedback.manager.save_auto_candidate → feedback（自动熵筛，value_tier 记录分级，所有对话入库）
     └── ConversationStore.add 溢出 → summarizer.compress_to_memory → summaries（内存）
 ```
@@ -865,11 +897,10 @@ ai_reflections / ai_behaviors：不衰减、不删
 **待办（backlog）：**
 - 声纹识别（`user_manager` 接口已预留）
 - 主动发言（`proactive/loop.py`，让"明天提醒"类事件真正兑现）
-- 聊天房间语义（`session_id` 升级为 `room_id`，多用户共享对话；`_short_term_block` 按条件恢复）
-- `ai_behaviors` 关系加权（别人触发的经验按当前用户亲密度打折，避免对所有人一刀切）
-- `utterance_type` 五类（陈述/偏好/指令/指代旧话题/闲聊），用 Ruhui `choice` 原语
-- `llm_traces` 补 `message_id` + `summarize` / `conflict` 两类埋点
-- 关键词判断 → 意图分类器（需要标注 200+ 条，训一个小模型替换 `_WORK_KEYWORDS` / `_RELATION_KEYWORDS`）
+- 聊天房间语义（`session_id` 升级为 `room_id`，多用户共享对话）
+- `utterance_type` 五类（陈述/偏好/指令/指代旧话题/闲聊），用 Ruhui `choice` 原语，`injection_controller` 和 `_should_extract` 都消费
 - `collect.py` + `questions.json` 知识数据采集（bare profile）
+- `pending_consolidate` 期间旧记忆可见性（当前被过滤，可改为降权 0.7 注入）
+- 别名表（`user_aliases` + `normalize_name`），解决昵称
 - workspace 跨用户协作（`subject_ids` 共享）
 - 记忆库索引优化（`_daily_count` 改 range 查询，`solidify_decay` 加 WHERE 过滤）
