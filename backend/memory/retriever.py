@@ -250,6 +250,8 @@ def _short_term_block(
         return ""
     try:
         rows = database.load_recent_conversations(session_id, days=days, limit=40)
+        # 只保留其他用户说的话，当前用户的话由 ConversationStore.history 负责
+        rows = [r for r in rows if r["user_id"] != current_user_id]
     except Exception as e:
         print(f"[Memory] ⚠️ 加载短期记忆失败: {e}", flush=True)
         return ""
@@ -274,7 +276,7 @@ def _short_term_block(
         return ""
     # 反转回对话顺序（旧→新）
     lines.reverse()
-    return "【近期对话】\n" + "\n".join(lines)
+    return "【房间内其他人的近期对话（当前对话人不在其中）】\n" + "\n".join(lines)
 
 
 # ========== 组装 ==========
@@ -304,10 +306,15 @@ def build_memory_block(
     need_workspace = decision["inject_workspace"]
     need_relation = decision["inject_relation"]
 
+    ut = sem.get("utterance_type", {})
+    ut_top = max(ut, key=ut.get) if ut else "?"
+    ut_conf = ut.get(ut_top, 0.0) if ut else 0.0
+
     print(
         f"[Retriever] 🧠 sem: work={sem.get('work_prob', 0):.2f} "
         f"relation={sem.get('relation_prob', 0):.2f} "
         f"command={sem.get('command_prob', 0):.2f} "
+        f"ut={ut_top}({ut_conf:.2f}) "
         f"| decision: ws={need_workspace} rel={need_relation} "
         f"(ws_score={decision['work_score']:.2f}, rel_score={decision['relation_score']:.2f}) "
         f"known_name={has_known_name}",

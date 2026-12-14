@@ -2,7 +2,16 @@
 """短期记忆：内存滑动窗口 + SQLite 持久化 + 上下文压缩"""
 
 from . import database
+from datetime import datetime
 
+
+def _format_gap(prev: datetime, curr: datetime) -> str:
+    seconds = (curr - prev).total_seconds()
+    if seconds < 3600:
+        return f"{int(seconds // 60)} 分钟"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)} 小时"
+    return f"{int(seconds // 86400)} 天"
 
 class ConversationStore:
     def __init__(self, max_turns: int = 10, system_prompt: str = ""):
@@ -31,7 +40,11 @@ class ConversationStore:
             print(f"[Chat] ⚠️ 加载对话历史失败: {e}", flush=True)
 
     def add(self, role: str, content: str):
-        self.history.append({"role": role, "content": content})
+        self.history.append({
+            "role": role,
+            "content": content,
+            "created_at": datetime.now().isoformat(),
+        })
         max_len = self.max_turns * 2
 
         # 超过上限 4 条（2 轮）才触发压缩
@@ -68,7 +81,29 @@ class ConversationStore:
                 + "\n".join(f"- {s}" for s in self.summaries[-5:])
             )
             messages.append({"role": "system", "content": summary_text})
-        messages.extend(self.history)
+
+        prev_time = None
+        for msg in self.history:
+            created_at = msg.get("created_at")
+            curr_time = None
+            if created_at:
+                try:
+                    curr_time = datetime.fromisoformat(created_at)
+                except Exception:
+                    curr_time = None
+
+            if prev_time and curr_time:
+                if (curr_time - prev_time).total_seconds() > 30 * 60:
+                    gap = _format_gap(prev_time, curr_time)
+                    messages.append({
+                        "role": "system",
+                        "content": f"——以上是 {gap} 前的对话，以下为新对话——",
+                    })
+            if curr_time:
+                prev_time = curr_time
+
+            messages.append({"role": msg["role"], "content": msg["content"]})
+
         return messages
 
     def clear(self):

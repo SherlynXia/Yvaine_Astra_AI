@@ -122,16 +122,23 @@ def parse_time_hint(hint: str) -> str | None:
     h = hint.strip()
 
     base = _parse_date_base(h, now)
+    tod = _parse_time_of_day(h)
+
+    # 只有时间没有日期（"下午3点"）→ 默认今天
+    if base is None and tod is not None:
+        base = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
     if base is None:
         return None
 
-    tod = _parse_time_of_day(h)
     if tod is not None:
         target = base.replace(hour=tod[0], minute=tod[1])
-        # 具体时间已过 → 不解析
+        # 纯时间（没日期词）且已过 → 顺延到明天
         if target <= now:
-            return None
+            if _parse_date_base(h, now) is None:
+                target = target + timedelta(days=1)
+            else:
+                return None
         return target.isoformat()
 
-    # 只有日期没有具体时间：返回那天结束（次日 0 点）
-    return (base + timedelta(days=1)).isoformat()
+    return base.replace(hour=23, minute=59, second=59, microsecond=0).isoformat()

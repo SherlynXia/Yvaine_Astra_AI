@@ -553,11 +553,14 @@ def append_conversation(session_id: str, user_id: str, role: str, content: str):
 def load_conversation(session_id: str, user_id: str, limit: int = 20) -> list[dict]:
     conn = get_conn()
     rows = conn.execute(
-        "SELECT role, content FROM conversation_history "
+        "SELECT role, content, created_at FROM conversation_history "
         "WHERE session_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?",
         (session_id, user_id, limit),
     ).fetchall()
-    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+    return [
+        {"role": r["role"], "content": r["content"], "created_at": r["created_at"]}
+        for r in reversed(rows)
+    ]
 
 
 def load_recent_conversations(session_id: str, days: int = 3, limit: int = 40) -> list[dict]:

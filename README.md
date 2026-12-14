@@ -495,6 +495,7 @@ LLM 只负责识别时间表达并原样输出（`expires_at_hint`），计算�
 - `parse_time_hint("今天中午11点40")` → `2026-12-10T11:40`
 - `parse_time_hint("12月12日")` → `2026-12-12T00:00`
 - 支持：今天/明天/后天/N天后/下周X/N月X日/月底/下月初，带具体时间（下午2点、中午11点40）
+- 纯时间（“下午3点”）没有日期词时默认今天；如果今天该时间已过，顺延到明天
 - 解析失败或时间已过 → 返回 `None`，`expires_at` 为空
 
 只有 `type='event'` 才解析 `expires_at`，`fact`/`emotion` 一律 NULL。
@@ -540,7 +541,8 @@ LLM 只负责识别时间表达并原样输出（`expires_at_hint`），计算�
 #### 短期记忆
 
 - 触发：`build_memory_block` 查当前 `session_id` 最近 3 天有几个不同 `user_id`
-- `user_count ≥ 2`（多用户房间）→ 注入 `_short_term_block`，`max_chars=500`，AI 能看到其他人的对话
+- `_short_term_block` 过滤 `current_user_id`，只注入其他人的话，当前用户的话由 `ConversationStore.history` 覆盖
+- 相邻消息间隔 > 30 分钟时，`get_messages` 插一条 system 断点“——以上是 X 天前的对话——”，AI 不把旧事说成“刚刚”
 - `user_count = 1`（单人）→ 跳过，由 `ConversationStore.history` 覆盖最近 10 轮
 - 不落库，`conversation_history` 3 天清理
 

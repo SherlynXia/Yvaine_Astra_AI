@@ -41,10 +41,22 @@ def _extract_prob(value) -> float:
                 return float(value[key])
     return 0.0
 
+def _extract_choice(value) -> dict:
+    """从 Ruhui choice 返回里取概率分布。实际结构：{type, choice, confidence, probabilities}"""
+    if not isinstance(value, dict):
+        return {}
+    probs = value.get("probabilities")
+    if isinstance(probs, dict):
+        return {k: float(v) for k, v in probs.items() if isinstance(v, (int, float))}
+    # 容错：只有 choice 没有分布
+    choice = value.get("choice")
+    if choice:
+        return {choice: 1.0}
+    return {}
 
 def judge_injection(query: str) -> dict:
     """判断当前 query 是否涉及工作/关系/指令，返回概率 0-1。失败返回全 0。"""
-    empty = {"work_prob": 0.0, "relation_prob": 0.0, "command_prob": 0.0}
+    empty = {"work_prob": 0.0, "relation_prob": 0.0, "command_prob": 0.0, "utterance_type": {},}
     if not query or not query.strip():
         return empty
     try:
@@ -65,6 +77,17 @@ def judge_injection(query: str) -> dict:
                     "type": "noul",
                     "instructions": "这句话是在发起指令或请求（如'帮我做X'），而不是陈述或闲聊吗？",
                 },
+                "utterance_type": {
+                    "type": "choice",
+                    "instructions": "这句话属于哪一类？",
+                    "criteria": {
+                        "陈述事实": "陈述一个事实或状态",
+                        "表达偏好": "表达喜好、厌恶或意愿",
+                        "发起指令": "请求或命令 AI 做某事",
+                        "指代旧话题": "指代之前聊过的话题或事件",
+                        "闲聊或提问": "日常寒暄、闲聊或提问",
+                    },
+                },
             },
         )
         elapsed_ms = (time.time() - t0) * 1000
@@ -76,6 +99,7 @@ def judge_injection(query: str) -> dict:
             "work_prob": _extract_prob(answers.get("is_work_topic")),
             "relation_prob": _extract_prob(answers.get("is_relation_topic")),
             "command_prob": _extract_prob(answers.get("is_command")),
+            "utterance_type": _extract_choice(answers.get("utterance_type")),
         }
     except Exception as e:
         print(f"[Semantic] ⚠️ 判断失败，返回 0: {e}", flush=True)
