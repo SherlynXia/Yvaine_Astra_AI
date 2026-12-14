@@ -16,7 +16,13 @@ def select_injection(
       {inject_workspace, inject_relation, work_score, relation_score}
     """
     ext = external_state or {}
-    command_penalty = float(sem.get("command_prob", 0.0)) * 0.3
+    # 指令概率取两个信号的最大值：noul 二分类 + utterance_type 五分类的"发起指令"
+    ut = sem.get("utterance_type") or {}
+    command_prob = max(
+        float(sem.get("command_prob", 0.0)),
+        float(ut.get("发起指令", 0.0)),
+    )
+    command_penalty = command_prob * 0.3
 
     work_score = float(sem.get("work_prob", 0.0)) - command_penalty
     relation_score = (
