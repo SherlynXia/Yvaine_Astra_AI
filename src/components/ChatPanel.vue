@@ -87,7 +87,7 @@
           type="text"
           placeholder="输入消息..."
           @keydown.enter="handleSend"
-          :disabled="isTyping || isConnecting"
+          :disabled="isConnecting"
         />
         <button
           @click="handleSend"
@@ -97,12 +97,6 @@
         </button>
       </div>
 
-      <!-- TTS 测试按钮 -->
-      <div class="test-area">
-        <button class="test-btn" @click="testTTS" :disabled="!isConnected">
-          🔊 测试语音
-        </button>
-      </div>
     </div>
   </div>
 </template>
@@ -129,7 +123,6 @@ const emit = defineEmits<{
   switchUser: [userId: string];
   createUser: [name: string];
   send: [text: string];
-  testTTS: [];
   feedback: [messageId: string, rating: 'good' | 'bad'];
 }>();
 
@@ -143,7 +136,7 @@ const statusText = computed(() => {
 });
 
 const canSend = computed(() => {
-  return inputText.value.trim().length > 0 && !props.isTyping && !props.isConnecting;
+  return inputText.value.trim().length > 0 && !props.isConnecting;
 });
 
 function onUserChange(e: Event) {
@@ -164,14 +157,11 @@ function toggleExpand() {
 
 function handleSend() {
   const text = inputText.value.trim();
-  if (!text || props.isTyping) return;
+  if (!text) return;
   emit('send', text);
   inputText.value = '';
 }
 
-function testTTS() {
-  emit('testTTS');
-}
 </script>
 
 <style scoped>
@@ -443,32 +433,6 @@ function testTTS() {
   cursor: not-allowed;
 }
 
-.test-area {
-  padding: 8px 16px;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
-}
-
-.test-btn {
-  width: 100%;
-  padding: 8px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.05);
-  color: rgba(255, 255, 255, 0.6);
-  font-size: 12px;
-  cursor: pointer;
-  transition: all 0.3s;
-}
-
-.test-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.1);
-  color: white;
-}
-
-.test-btn:disabled {
-  opacity: 0.3;
-  cursor: not-allowed;
-}
 
 /* 滚动条美化 */
 .message-list::-webkit-scrollbar {

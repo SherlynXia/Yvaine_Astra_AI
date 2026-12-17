@@ -14,8 +14,8 @@
 | 后端框架 | Python FastAPI + Uvicorn |
 | LLM 对话 | DeepSeek API（默认 `deepseek-flash`）/ 本地 Ollama，流式输出 |
 | TTS 语音 | 火山引擎豆包语音合成 2.0（双向流式 + phoneme） |
-| 记忆系统 | SQLite 十二表 + ChromaDB 四 collection（bge-small-zh-v1.5 本地加载） |
-| 语义判断 | Ruhui 0.8B LLM 后端（本地加载），输出工作/关系/指令三类校准概率 |
+| 记忆系统 | SQLite 十五表 + ChromaDB 四 collection（bge-small-zh-v1.5 本地加载） |
+| 语义判断 | Ruhui 0.8B LLM 后端（本地加载），输出工作/关系/指令三类概率 + `utterance_type` 五类（陈述/偏好/指令/指代旧话题/闲聊） |
 
 ---
 
@@ -31,6 +31,10 @@ Yvaine_Astra_AI/
 │   │   ├── chat_service.py         # 编排层：记忆 + LLM + 情绪 + 动作
 │   │   ├── action_parser.py        # 流式剥离 () 中的动作描写
 │   │   └── semantic_judge.py       # Ruhui 语义判断（工作/关系/指令概率）
+│   ├── room/                       # 🏠 房间层
+│   │   ├── router.py               # 消息路由：to_ai / to_user / to_all / unknown
+│   │   ├── watcher.py              # 观察：对非 to_ai 消息打标 should_ai_respond
+│   │   └── compressor.py           # 房间对话压缩（30 分钟前 / 超量触发）
 │   ├── llm/                        # 🤖 LLM 层
 │   │   ├── base.py                 # LLMProvider 接口（含 chat_stream）
 │   │   ├── ollama_provider.py
@@ -41,9 +45,9 @@ Yvaine_Astra_AI/
 │   │   ├── websocket.py            # WS 单向流式
 │   │   └── bidi.py                 # 双向流式（phoneme）
 │   ├── memory/                     # 🧬 记忆层
-│   │   ├── short_term.py           # ConversationStore（history + summaries 内存）
-│   │   ├── summarizer.py           # 上下文压缩（写内存，不落库）
-│   │   ├── database.py             # SQLite 十二表（含 workspace + relationship + llm_traces）
+│   │   ├── short_term.py           # ConversationStore（history 带时间断点；summaries 字段已废弃）
+│   │   ├── summarizer.py           # 已废弃：压缩由 room.compressor 接管，文件保留仅作参考，后期移除
+│   │   ├── database.py             # SQLite 十五表（+ rooms / room_members / conversation_summaries）
 │   │   ├── vector_store.py         # ChromaDB 四 collection（+ workspace_items）
 │   │   ├── extractor.py            # 事实提取 + memory_layer 分流 + 关系抽取
 │   │   ├── reflection.py           # 用户规律反思（含衰减/强化）
@@ -126,7 +130,6 @@ Yvaine_Astra_AI/
 - 连接状态指示
 - 消息列表（用户/AI 气泡）
 - 文本输入与发送
-- TTS 测试按钮
 - 用户下拉框 + 新建用户按钮（`＋`）
 - 每条 AI 消息下方 👍/👎 评分按钮
 
@@ -396,13 +399,16 @@ ChatMessage {
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `short_term.py` | `ConversationStore`：本次连接内的 `history` + `summaries`（内存，断开即清） |
-| `summarizer.py` | 溢出窗口对话 → LLM 摘要 → 追加进 `conv.summaries`（不落库） |
-| `database.py` | SQLite 十二表 CRUD + 迁移 |
+| `short_term.py` | `ConversationStore`：本次连接内 `history`（带 `created_at`，间隔 >30 分钟插时间断点）；`summaries` 字段保留但不再写入 |
+| `summarizer.py` | 已废弃，压缩由 `room.compressor` 接管 |
+| `database.py` | SQLite 十五表 CRUD + 迁移 |
 | `vector_store.py` | ChromaDB 四 collection 读写（含 workspace_items） |
 | `extractor.py` | 事实提取 → `user_memories`（含相近融合：单条 LLM 合并 / 多条整合重写）；`memory_layer` 分流到 workspace；`mentioned_relations` 观察；被动反思 → `ai_behaviors` |
 | `reflection.py` | 用户规律反思 → `ai_reflections`，含衰减/强化（C 方案） |
 | `retriever.py` | 六段按需检索：核心事实 / 相关记忆 / 对用户的理解 / 学到的经验 / 工作话题 / 关系 |
+| `room/router.py` | 消息路由：实体靠关键词，意图靠 `utterance_type` 五类；回答继承 / 追问 AI / 祈使句 / 指代旧话题 |
+| `room/watcher.py` | 对 `is_addressed_to_ai=0` 的消息异步调 LLM，打标 `should_ai_respond`（只打标不执行） |
+| `room/compressor.py` | 10 分钟循环：10 分钟前 ≥5 条 或 未压缩 ≥10 条 → LLM 压缩写 `conversation_summaries` |
 | `injection_controller.py` | 纯规则注入决策：消费 Ruhui 概率 + 人名信号，决定注入哪几段 |
 | `name_match.py` | 名字匹配：长名字优先占位，解决"凛"/"夏凛"包含关系 |
 | `time_parser.py` | 中文时间表达 → 绝对日期，LLM 只识别不计算 |
@@ -423,12 +429,14 @@ ChatMessage {
 | 关系网·AI↔用户 | `ai_user_relationships` | 三维（familiarity / trust / intimacy / stage） | 每轮更新，不衰减 |
 | 关系网·用户↔用户 | `user_user_relationships` | 融合后的关系（relation_type / closeness / is_mutual） | 每轮观察更新，不删 |
 | 关系网·单方声明 | `relation_claims` | "谁说过和谁是什么关系" | 解除关系时删，不衰减 |
-| 短期记忆 | `conversation_history` | 场景内逐字对话（跨用户） | 3 天清理 |
-| 当前上下文 | `ConversationStore.history` | 本次连接最近 10 轮 | 连接断开即清 |
-| 上下文压缩 | `ConversationStore.summaries` | 溢出窗口摘要 | 连接断开即清 |
+| 房间·房间 | `rooms` | 房间容器（room_id / room_name / owner / last_active_at） | 永久，默认 `room_default` |
+| 房间·成员 | `room_members` | 谁在房间、`last_seen_at` | 登录 `join_room`，每轮 `touch_member`，30 分钟不发言自然离线 |
+| 房间·摘要 | `conversation_summaries` | 10 分钟前对话的 LLM 摘要（start_id / end_id / summary） | 永久，注入时替代原始 |
+| 短期记忆 | `conversation_history` | 场景内逐字对话（**房间级**，含 `room_id` / `is_addressed_to_ai` / `utterance_type` / `should_ai_respond` / `ai_responded`） | 3 天清理 |
+| 当前上下文 | `ConversationStore.history` | 本次连接最近 10 轮（带 `created_at`，间隔 >30 分钟插时间断点） | 连接断开即清 |
 | 反馈数据 | `feedback` | 👍/👎 手动 + 熵筛自动候选 | 永久，训练用 |
 
-#### SQLite 十二表
+#### SQLite 十五表
 
 | 表 | 关键字段 | 说明 |
 | :--- | :--- | :--- |
@@ -441,7 +449,10 @@ ChatMessage {
 | `ai_user_relationships` | `user_id`, `familiarity`, `trust`, `intimacy`, `stage` | AI ↔ 每个用户的三维 |
 | `user_user_relationships` | `user_a`, `user_b`, `relation_type`, `closeness`, `confidence`, `is_mutual`, `observed_sentiment`, `observed_mentions` | 用户间关系（融合后） |
 | `relation_claims` | `claimant_id`, `target_id`, `relation_type`, `stated_closeness` | 单方声明（多对多，融合前） |
-| `conversation_history` | `session_id`, `user_id`, `role` | 短期记忆逐字 |
+| `conversation_history` | `session_id`, `user_id`, `role`, `room_id`, `is_addressed_to_ai`, `utterance_type`, `should_ai_respond`, `ai_responded` | 房间对话逐字（3 天清理） |
+| `rooms` | `room_id`, `room_name`, `owner_user_id`, `status`, `last_active_at` | 房间容器，默认 `room_default`（owner=`ai_self`） |
+| `room_members` | `room_id`, `user_id`, `joined_at`, `last_seen_at`, `status` | 房间成员，30 分钟不发言自然离线 |
+| `conversation_summaries` | `summary_id`, `room_id`, `start_id`, `end_id`, `summary` | 房间对话摘要，`start_id`/`end_id` 标记覆盖范围 |
 | `feedback` | `manual_rating`, `entropy_score`, `value_tier`, `prompt_profile`, `user_message`, `ai_reply` | 训练数据源（自动熵筛 + 人工评价，所有对话入库） |
 | `llm_traces` | `task_type`, `model`, `prompt`, `response`, `parsed_ok`, `prompt_version`, `message_id` | 结构化任务调用记录，供训练记忆提取模型；`message_id` 关联 `feedback` |
 
@@ -451,7 +462,7 @@ ChatMessage {
 | :--- | :--- | :--- |
 | `user_memories` | `user_memories` | `subject_id + scope + type` 过滤 |
 | `ai_reflections` | `ai_reflections` | 按 `user_id` 过滤，`importance < 0.4` 不注入 |
-| `ai_behaviors` | `ai_behaviors` | 全局，不区分用户（待办：关系加权） |
+| `ai_behaviors` | `ai_behaviors` | 全局，按 `triggered_by` 触发者亲密度加权（自己 1.0 / ai_self 0.7 / 别人 0.3×intimacy） |
 | `workspace_items` | `workspace_items` | 按 `topic_id` 过滤（话题内去重） |
 
 #### 写入规则
@@ -467,21 +478,27 @@ ChatMessage {
 - `relationship.update_after_turn`（每轮对话同步）→ 更新 `ai_user_relationships`（familiarity+1，情绪词 intimacy+2，口头表扬/批评 trust±1）
 - `save_auto_candidate`（每轮对话结束，`main.py` 的 `ws_chat` 里调用）→ `entropy.compute_entropy_score()` 打分，**所有对话都入库**（`value_tier` 记录 `high`/`medium`/`low`），人工救回时直接 `UPDATE manual_rating`，无需补插
 - `save_feedback`（人工 👍/👎）→ 按 `message_id` upsert：已有自动行 `UPDATE manual_rating`，无行 `INSERT`（**不接关系网 trust**，独立数据）
+- `room.router` 判 `to_user` → `extractor.extract_and_store(addressed_to="to_user", target_user_id=...)`，关于目标用户的信息 `scope` 强制 `shared`，并更新 `user_user_relationships.observed_sentiment`（默认 +0.2，含负面词 -0.5）
+- `room.watcher`（非 `to_ai` 消息，异步）→ `conversation_history.should_ai_respond` 打标，**只打标不执行**
+- `room.compressor`（每 10 分钟）→ 10 分钟前 ≥5 条 或 未压缩 ≥10 条 → 写 `conversation_summaries`，`llm_traces.task_type='compress'`
 
 #### 语义判断（Ruhui）
 
-`core/semantic_judge.py` 加载 Ruhui 0.8B LLM 后端，对当前 query 输出三个校准概率：
+`core/semantic_judge.py` 加载 Ruhui 0.8B LLM 后端，对当前 query 输出：
 
 | 维度 | 用途 |
 |---|---|
-| `work_prob` | 是否在聊工作/项目/创作 |
-| `relation_prob` | 是否在聊人际关系/情感 |
-| `command_prob` | 是否在发起指令/请求 |
+| `work_prob` | 是否在聊工作/项目/创作（noul） |
+| `relation_prob` | 是否在聊人际关系/情感（noul） |
+| `command_prob` | 是否在发起指令/请求（noul） |
+| `utterance_type` | 五类概率分布（choice）：陈述事实 / 表达偏好 / 发起指令 / 指代旧话题 / 闲聊或提问 |
 
-`injection_controller.select_injection` 消费这三个概率 + 人名命中信号，纯规则计算：
+`injection_controller.select_injection` 消费概率 + 人名信号，纯规则计算：
 
+- `command_prob` 取 noul 和 `utterance_type["发起指令"]` 的 max
 - `work_score = work_prob − command_prob × 0.3`，`≥ 0.4` 注入工作话题
 - `relation_score = relation_prob + 人名命中 × 0.3 − command_prob × 0.3`，`≥ 0.4` 注入关系段
+- `utterance_type["指代旧话题"] ≥ 0.3` → `retrieve_user_memories` 提权（`top_k=8` / `max_chars=500` / `similarity≥0.3`）
 
 名字匹配走 `name_match.py`：长名字优先占位，短名字跳过被占用的区间。关系网里有"凛"和"夏凛"时，"夏凛最近"只命中"夏凛"，"我和凛"只命中"凛"，"凛和夏凛"两个都命中。
 
@@ -531,20 +548,31 @@ LLM 只负责识别时间表达并原样输出（`expires_at_hint`），计算�
 - `importance < 0.4` 的反思休眠：**留在库中不删，检索时不注入**
 - 休眠的反思被再次强化（`dist < 0.1`）可复活
 
-#### 上下文压缩
+#### 房间对话压缩（`room.compressor`）
 
-- 触发：`ConversationStore.history` 超过 `max_turns*2 + 4` 条
-- 处理：溢出最早 4 条 → LLM 压缩成 2-3 句 → 存进 `summaries` 内存列表
-- 注入：`get_messages()` 把 `summaries` 拼成一条 system 消息，插在历史之前
-- **不落库，断开即清**
+独立 10 分钟循环（`compress_loop`），两种触发：
 
-#### 短期记忆
+- **常规**：10 分钟前的未压缩消息 ≥ 5 条
+- **超量**：未压缩总数 ≥ 10 条（不等 10 分钟）
 
-- 触发：`build_memory_block` 查当前 `session_id` 最近 3 天有几个不同 `user_id`
-- `_short_term_block` 过滤 `current_user_id`，只注入其他人的话，当前用户的话由 `ConversationStore.history` 覆盖
-- 相邻消息间隔 > 30 分钟时，`get_messages` 插一条 system 断点“——以上是 X 天前的对话——”，AI 不把旧事说成“刚刚”
-- `user_count = 1`（单人）→ 跳过，由 `ConversationStore.history` 覆盖最近 10 轮
-- 不落库，`conversation_history` 3 天清理
+流程：`_select_uncompressed` 跳过已被 `conversation_summaries` 覆盖的 id 范围 → 拼对话文本 → LLM 压缩成 2-3 句 → 写 `conversation_summaries(start_id, end_id, summary)` → 埋点 `llm_traces.task_type='compress'`。
+
+LLM 空返回重试 2 次，仍空则跳过。原始 `conversation_history` **不删**，注入时用 `load_room_context` 取 summary + 未压缩部分。
+
+`summarizer.py` 已退役，`ConversationStore.summaries` 不再写入。
+
+
+#### 房间记忆（`_short_term_block`）
+
+`build_memory_block` 注入房间级上下文，与当前用户的 `ConversationStore.history` 是两条独立链路：
+
+- **活跃成员**：`list_active_members("room_default", active_minutes=30)`，排除当前说话人 + AI 外的活跃人数也用于路由（`other_active_count`）
+- **房间近期摘要**：`conversation_summaries` 最近 5 条（30 分钟前对话的 LLM 压缩）
+- **房间内其他人的近期对话**：`conversation_history` 里未压缩部分（`id > max(end_id)`），过滤 `current_user_id`
+- **待回应消息**：`list_pending_respond("room_default", minutes=30)`，`should_ai_respond=1` 且 `ai_responded=0` 的消息
+
+房间记忆段**独立拼装，不参与 `max_total_chars` 截断**（截断只作用于记忆类 6 段）。
+
 
 #### 长期记忆：工作记忆（workspace）
 
@@ -575,6 +603,36 @@ LLM 只负责识别时间表达并原样输出（`expires_at_hint`），计算�
 
 
 **历史素材迁移**：`migrate_cleanup.py` 导出 `pending_workspace.json` → `workspace.import_pending()` 或手动 `migrate_pending_workspace.py` 定向插入。
+
+#### 房间系统（`room/`）
+
+**默认房间**：`room_default`（`渊鸢的房间`，owner=`ai_self`），登录时 `join_room` 自动加入，无新建房间功能。
+
+**活跃判定**：每轮聊天消息 `touch_member` 更新 `last_seen_at`，`list_active_members(active_minutes=30)` 取 30 分钟内有发言的成员。登录不算发言，刚登录没说话的用户在 `build_memory_block` 里由当前用户显式补进成员列表。
+
+**消息路由**（`room/router.py`）：
+
+| 顺序 | 规则 | 结果 |
+|---|---|---|
+| 0 | 回答继承：上一条 `to_user` 且 target 是当前说话人，这句以 `没/是/对/嗯/好/不/有/在/行/可以` 开头 | `to_user` |
+| 1 | 追问 AI：上一条 `speaker_id="ai_self"`，这句含问号或疑问词 | `to_ai` |
+| 2 | `"你向/对/跟/给" + 她/他/它/人名` | `to_ai` |
+| 3 | `"帮/为/给" + 渊鸢` 且无 `"帮我/你帮我/请帮"` | `to_user`（有提到其他人）或 `to_all` |
+| 4 | 提 AI 名字 | `to_ai` |
+| 5 | 提其他用户 | `to_user`（有"你"或名字在句首或 `cmd/chat/pref ≥ 0.35`） |
+| 6 | "你们/大家/各位" | `other_active_count==0` → `to_ai`；否则 `to_all` |
+| 7 | 祈使词（"和她说/转告/收尾/提醒"） | 有 `to_user` 上下文继承；否则 `to_ai` |
+| 8 | `指代旧话题 ≥ 0.3` 或指代词（"那个/上次/之前"） | `to_ai` |
+| 9 | `cmd ≥ 0.4` | `to_ai` |
+| 10 | `pref ≥ 0.4` | `other_active_count==0` → `to_ai`；否则 `to_all` |
+| 11 | 兜底 | `other_active_count==0` → `to_ai`；否则 `unknown` |
+
+**非 `to_ai` 处理**（`main.py`）：`append_conversation(is_addressed_to_ai=0)` → 异步 `extract_and_store` + 异步 `mark_should_respond` → 发空 `message` 重置前端 `isTyping`。
+
+**`to_ai`**：正常 `chat_stream`。AI 回复后把 `last_route_by_room` 标 `speaker_id="ai_self"`，供下一句"追问 AI"继承。
+
+**`should_ai_respond` 消费**：只打标不执行（`should_ai_respond=1` 的消息在下一轮 `to_ai` 的 `【你可能该回应的消息】` 段注入，作为兜底）；`to_ai` 回复后 `mark_pending_responded` 把当前所有 pending 标 `ai_responded=1`。**真正的"当场插话"留给 `proactive` 模块**。
+
 
 #### 长期记忆：关系网（relationships）
 
@@ -687,7 +745,8 @@ python backend/memory_cli.py list-nearby --threshold 0.25  # 列出相近记忆�
 | `chat_stream`（对话） | 800 | 回复 100–300 字，800 足够 |
 | `extract_and_store`（提取） | 1500 | JSON 多字段，需要较大空间 |
 | `reflect_on_self` / `self_review`（反思） | 500 | 1–2 条行为经验 |
-| `_llm_consolidate`（融合） | 300 | 一句合并结果 |
+| `room.watcher`（插话判断） | 200 | JSON 单条 `should_respond` + `reason` |
+| `room.compressor`（压缩） | 400 | 2–3 句摘要 |
 
 `extract_and_store` 空返回时重试 3 次，间隔 1.5 秒，3 次仍空则跳过。
 
@@ -773,19 +832,17 @@ pnpm run tauri dev
 用户输入
 → useChat.send() → WebSocket
 → core/chat_service.chat_stream()
-    ├── memory/retriever 六段按需检索：
-    │   ├── user_memories：核心事实（永远）+ 话题相关（按隐私梯度过滤）
-    │   ├── ai_reflections：你对这个人的理解（importance ≥ 0.4，按 query 检索）
-    │   ├── ai_behaviors：你从过往学到的经验（按 query 检索）
-    │   ├── workspace：当前工作话题（query 含工作词才注入）
-    │   ├── relationship：你和他的关系（query 含人名/关系词才注入）
-    │   └── conversation_history：多用户房间时注入最近 3 天跨用户对话（500 字）
+    ├── room.router 消息路由：to_ai / to_user / to_all / unknown
+    ├── memory/retriever 按需检索：
+    │   ├── 房间内当前活跃的人（list_active_members）
+    │   ├── 你可能该回应的消息（should_ai_respond=1 未回应）
+    │   ├── 核心事实 / 相关记忆 / 反思 / 行为 / 工作话题 / 关系
+    │   └── 房间近期摘要（conversation_summaries）+ 房间内其他人的近期对话（conversation_history）
     ├── 记忆提取分流：
     │   ├── user_memories：关于人的稳定信息
     │   ├── workspace：当前项目素材
     │   ├── relation_claims + user_user_relationships：关系声明
     │   └── user_user_relationships.observed_sentiment：情感观察
-    ├── ConversationStore.summaries：本次连接内的上下文压缩
     ├── LLM 流式生成
     └── SentenceBuffer 句子切分
 → tts/facade 逐句合成音频
@@ -793,28 +850,14 @@ pnpm run tauri dev
 → useChat 音频队列顺序播放
 → useLive2D.speakWithPhonemes 口型同步
 → 异步后处理：
-    ├── relationship.update_after_turn → ai_user_relationships（三维）
-    ├── relationship.try_auto_detect_relation → relation_claims（"X 是我朋友"）
-    ├── extractor.extract_and_store → user_memories / workspace / relation_claims
-    ├── extractor.reflect_on_self → ai_behaviors（用户评价触发）
-    ├── llm_traces 埋点：extract（每轮）/ summarize（后台融合时）
-    ├── feedback.manager.save_auto_candidate → feedback（自动熵筛，value_tier 记录分级，所有对话入库）
-    └── ConversationStore.add 溢出 → summarizer.compress_to_memory → summaries（内存）
+    ├── extractor.extract_and_store（to_ai 在 _post_turn_tasks 里，to_user 在 main.py 里）
+    ├── room.watcher.mark_should_respond（非 to_ai 消息，打标 should_ai_respond）
+    ├── room.compressor 每 10 分钟：10 分钟前 ≥5 条 / 未压缩 ≥10 条 → conversation_summaries
+    ├── llm_traces 埋点：extract / summarize / watcher / compress
+    ├── feedback.manager.save_auto_candidate → feedback（所有对话入库）
+    └── ConversationStore.add 溢出 → 直接丢最早的 4 条（summarizer 退役）
 ```
 
-### 上下文压缩
-
-```
-ConversationStore.history 超过 24 条
-    ↓
-取最早 4 条 → LLM 压缩成 2-3 句
-    ↓
-追加到 ConversationStore.summaries（内存）
-    ↓
-下次 get_messages() 时拼成一条 system 消息
-    ↓
-连接断开 → summaries 随 ConversationStore 一起清空
-```
 
 ### 主动回看
 
@@ -898,11 +941,9 @@ ai_reflections / ai_behaviors：不衰减、不删
 
 **待办（backlog）：**
 - 声纹识别（`user_manager` 接口已预留）
-- 主动发言（`proactive/loop.py`，让"明天提醒"类事件真正兑现）
-- 聊天房间语义（`session_id` 升级为 `room_id`，多用户共享对话）
-- `utterance_type` 五类（陈述/偏好/指令/指代旧话题/闲聊），用 Ruhui `choice` 原语，`injection_controller` 和 `_should_extract` 都消费
+- 主动对话（`proactive/`：任务型 `expires_at` 到期提醒 + 社交型沉默/情绪触发；`should_ai_respond=1` 当前只打标不执行，留给 proactive 消费）
 - `collect.py` + `questions.json` 知识数据采集（bare profile）
-- `pending_consolidate` 期间旧记忆可见性（当前被过滤，可改为降权 0.7 注入）
-- 别名表（`user_aliases` + `normalize_name`），解决昵称
+- `pending_consolidate` 期间旧记忆降权 0.7 注入（当前被完全过滤）
+- 别名表（`user_aliases` + `normalize_name`）
 - workspace 跨用户协作（`subject_ids` 共享）
 - 记忆库索引优化（`_daily_count` 改 range 查询，`solidify_decay` 加 WHERE 过滤）

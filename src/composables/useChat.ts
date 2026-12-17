@@ -1,7 +1,7 @@
-import { ref, watch, onMounted } from 'vue';
+import { ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
-import { useWebSocket, type ChatMessage, type PhonemeInfo } from './useWebSocket';
+import { useWebSocket, type PhonemeInfo } from './useWebSocket';
 
 export interface ChatHistoryItem {
   role: 'user' | 'yvaine';
@@ -21,30 +21,31 @@ export function useChat(
   const {
     connect, disconnect, sendMessage, sendFeedback: wsSendFeedback,
     listUsers: wsListUsers, switchUser: wsSwitchUser, createUser: wsCreateUser,
-    isConnected, isConnecting, lastMessage, messageQueue, error,
+    isConnected, isConnecting, messageQueue, error,
   } = useWebSocket();
   const users = ref<UserInfo[]>([]);
   const currentUser = ref<UserInfo | null>(null);
   const history = ref<ChatHistoryItem[]>([]);
   const isTyping = ref(false);
   const isPlaying = ref(false);
-
+  let unlistenStarted: (() => void) | null = null;
+  let unlistenError: (() => void) | null = null;
 
   // 组件挂载时监听 Python 启动事件
   onMounted(async () => {
     console.log('🔄 等待 Python 后端启动...');
-    
+
     // 监听 Rust 发送的 python-started 事件
-    const unlisten = await listen<number>('python-started', (event) => {
+    unlistenStarted = await listen<number>('python-started', (event) => {
       console.log('✅ Python 后端已启动，端口:', event.payload);
       connect();
     });
-    
+
     // 也监听 python-error 事件
-    await listen<string>('python-error', (event) => {
+    unlistenError = await listen<string>('python-error', (event) => {
       console.error('❌ Python 后端启动失败:', event.payload);
     });
-    
+
     // 检查 Python 是否已经在运行（可能事件在挂载前已发送）
     try {
       const status = await invoke<{running: boolean, port: number}>('get_python_status');
@@ -56,11 +57,11 @@ export function useChat(
     } catch (e) {
       console.log('⚠️ 无法获取 Python 状态:', e);
     }
-    
-    // 清理函数
-    return () => {
-      unlisten();
-    };
+  });
+
+  onBeforeUnmount(() => {
+    unlistenStarted?.();
+    unlistenError?.();
   });
 
   let hasLoggedIn = false;
@@ -172,23 +173,22 @@ export function useChat(
 
         console.log('🔄 处理消息:', msg.type, msg.type === 'audio' ? `长度=${msg.audioBase64?.length}` : '');
 
-        if (msg.type === 'message' && msg.text) {
-          isTyping.value = false;
-          history.value.push({
-            role: 'yvaine',
-            text: msg.text,
-            emotion: msg.emotion,
-            messageId: msg.messageId,   // s保存 messageId
-            feedback: null,             // 初始未评分
-          });
-          // 1. 先应用情绪（基调）
-          if (onYvaineSpeak) {
-            onYvaineSpeak(msg.text, msg.emotion);
-          }
-
-          // 2. 再应用动作（优先级更高，可覆盖表情）
-          if (msg.actions && msg.actions.length > 0) {
-            onActions?.(msg.actions);
+      if (msg.type === 'message') {
+          isTyping.value = false;   // 无条件重置，不管 text 是否为空
+          if (msg.text) {
+              history.value.push({
+                  role: 'yvaine',
+                  text: msg.text,
+                  emotion: msg.emotion,
+                  messageId: msg.messageId,
+                  feedback: null,
+              });
+              if (onYvaineSpeak) {
+                  onYvaineSpeak(msg.text, msg.emotion);
+              }
+              if (msg.actions && msg.actions.length > 0) {
+                  onActions?.(msg.actions);
+              }
           }
         } else if (msg.type === 'user_list') {
           users.value = msg.users || [];

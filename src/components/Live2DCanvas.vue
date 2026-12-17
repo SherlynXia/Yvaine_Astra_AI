@@ -29,7 +29,6 @@
       :users="users"
       :current-user="currentUser"
       @send="handleChatSend"
-      @test-tts="handleTestTTS"
       @feedback="sendFeedback"
       @switch-user="switchUser"
       @create-user="createUser"
@@ -99,15 +98,14 @@ const {
   isConnected,
   isConnecting,
   isTyping,
-  isPlaying,
   send: sendChat,
   sendFeedback,
-  users, 
-  currentUser, 
-  switchUser, 
-  createUser, 
+  users,
+  currentUser,
+  switchUser,
+  createUser,
 } = useChat(
-  (text: string, emotion?: string) => {
+  (_text: string, emotion?: string) => {
     if (emotion) applyEmotion(emotion);
   },
   (duration: number) => {
@@ -125,10 +123,6 @@ function toggleMouseFollow() {
 
 function handleChatSend(text: string) {
   sendChat(text);
-}
-
-function handleTestTTS() {
-  sendChat('测试语音功能');
 }
 
 onMounted(async () => {
