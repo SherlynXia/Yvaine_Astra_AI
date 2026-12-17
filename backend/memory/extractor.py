@@ -30,6 +30,8 @@ NEGATIVE_WEIGHTS = {
 
 STRONG_TRIGGERS = {"我叫", "我是", "我喜欢", "我不喜欢", "我讨厌", "记住", "别忘", "提醒我", "记得提醒"}
 
+_NEGATIVE_WORDS = ("烦", "讨厌", "别", "不想", "滚", "闭嘴")
+
 SELF_REFLECT_TRIGGERS = [
     "你太", "你有点", "别这么", "不是这个", "答非所问",
     "不对", "错了", "重来", "换个说法",
@@ -45,6 +47,12 @@ _QUESTION_WORDS = [
     "干嘛", "干啥", "吗", "嘛", "呢", "呀", "了嘛", "了没",
 ]
 
+# 祈使/任务词：命中说明是"让 AI 做事"，不是纯询问
+_IMPERATIVE_WORDS = [
+    "和她说", "和他说", "转告", "告诉她", "告诉他", "跟她说", "跟他说",
+    "记得", "别忘了", "提醒", "告诉我", "回我", "收尾", "处理", "安排",
+]
+
 THRESHOLD_SKIP = 1.0
 THRESHOLD_STRONG = 4.0
 MAX_MEMORIES_PER_DAY = 20
@@ -54,9 +62,9 @@ MAX_MEMORIES_PER_DAY = 20
 _SPEC_CORE = """
 输出严格 JSON 数组，元素字段：
 action(add|invalidate|update), memory_layer(user|workspace), type(fact|event|emotion),
-content(一句话), subject_name(当前说话人或'self'), scope(private|shared),
+content(一句话描述，用第一人称，'我'=渊鸢), subject_name(当前说话人或'self'), scope(private|shared),
 evidence(原话片段), target_memory_id(invalidate/update 时填), importance(0-1),
-expires_at_hint(event 时有时间表达才填，原样提取:"12月12日"/"明天"/"下周三"/"月底"，没有时间表达填 null),
+expires_at_hint(event 时有时间表达才填，原样提取:"12月12日"/"明天"/"下周三"/"月底"；条件待办（"等X来了问X"）填"7天后"兜底，避免永久；其他 event 没有时间表达填 null),
 item_type(workspace 时填:setting/character/plot/idea/draft),
 topic_hint(15字内), relation_info(声明关系时填), mentioned_relations(提到已知用户且有情感时填)
 
@@ -73,6 +81,11 @@ topic_hint(15字内), relation_info(声明关系时填), mentioned_relations(提
 【scope】private 本人隐私（情绪/敏感经历/第三方私密）/ shared 场景内可见（爱好/公开身份/关系）
 
 【action】add 新内容 / invalidate 明确否定旧记忆 / update 修正旧记忆的任何字段——内容、时间、类型。target_memory_id 从【已有记忆】里选
+
+【说话人对谁说】
+- 对 AI 说：提取说话人（"我"）的事实，subject_name 是说话人
+- 对某个用户说（如"夏凛对凛说"）：提取说话人关于对方的事实（"你明天出差"→ 凛明天出差，subject_name 是对方），scope 一律 shared
+- 对所有人说 / 未明确指向：只提取说话人自己的明确事实，不提取"你/他/她"指代的内容
 """
 
 _SPEC_RELATION = """
@@ -99,6 +112,9 @@ _COMMON_CONTEXT = """
 
 【已知的其他用户】
 {known_users}
+
+【说话人对谁说】
+{addressed_to_desc}
 
 【已有记忆（可能为空）】
 {existing_memories}
@@ -246,14 +262,15 @@ def _should_extract(text: str) -> tuple[bool, bool]:
     has_emotion = any(w in t for w in _EMOTION_WORDS)
     has_meta = any(p in t for p in META_PATTERNS)
     has_question = any(w in t for w in _QUESTION_WORDS)
+    has_imperative = any(w in t for w in _IMPERATIVE_WORDS)
 
     # 元对话/指令类：含元模式，且没有任何个人信息信号 → 跳过
     if has_meta and not has_self and not has_strong and not has_emotion:
         print(f"[Memory] ⏭️ 元对话/指令类，跳过 | {t[:30]}", flush=True)
         return False, False
 
-    # 纯询问：含疑问词，且不含“我”、不含强触发词、不含情绪词 → 跳过
-    if has_question and not has_self and not has_strong and not has_emotion:
+    # 纯询问：含疑问词，且不含"我"、不含强触发词、不含情绪词、不含祈使词 → 跳过
+    if has_question and not has_self and not has_strong and not has_emotion and not has_imperative:
         print(f"[Memory] ⏭️ 纯询问，跳过 | {t[:30]}", flush=True)
         return False, False
 
@@ -493,7 +510,17 @@ async def self_review(provider: LLMProvider, user_id: str, user_name: str, recen
 
 
 # ========== 主函数（事实提取，写 user_memories） ==========
-async def extract_and_store(provider: LLMProvider, user_id: str, user_message: str, ai_reply: str = "", message_id: str = ""):
+async def extract_and_store(
+    provider: LLMProvider,
+    user_id: str,
+    user_message: str,
+    ai_reply: str = "",
+    message_id: str = "",
+    addressed_to: str = "to_ai",
+    target_user_id: str = "",
+):
+    """user_id 现在是 speaker_id 语义（谁说的）"""
+    speaker_id = user_id
     print(f"[Memory] 🔍 extract_and_store 被调用", flush=True)
 
     should, strong = _should_extract(user_message)
@@ -512,6 +539,7 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
     known_users_text = "、".join(r["name"] for r in known if r["user_id"] != user_id) or "（无）"
     name_to_id = {r["name"]: r["user_id"] for r in known}
     name_to_id[current_user_name] = user_id
+    name_to_id_inv = {v: k for k, v in name_to_id.items()}
     # 构建 relation spec 触发用的名字列表：排除 AI 自己和当前用户
     relation_trigger_names = [
         n for n, uid in name_to_id.items()
@@ -545,6 +573,16 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
         output_spec += _SPEC_RELATION
         print(f"[Memory] 📎 注入 relation spec（命中人名: {matched_names}）", flush=True)
 
+    if addressed_to == "to_ai":
+        addressed_to_desc = "对 AI（渊鸢）说"
+    elif addressed_to == "to_user" and target_user_id:
+        target_name = name_to_id_inv.get(target_user_id, "某人")
+        addressed_to_desc = f"对「{target_name}」说"
+    elif addressed_to == "to_all":
+        addressed_to_desc = "对房间里所有人说"
+    else:
+        addressed_to_desc = "未明确指向"
+
     template = STRONG_PROMPT if strong else NORMAL_PROMPT
     prompt = template.format(
         current_user_name=current_user_name,
@@ -552,6 +590,7 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
         existing_memories=existing_text or "（无）",
         user_message=user_message,
         output_spec=output_spec,
+        addressed_to_desc=addressed_to_desc,
         current_time=datetime.now().strftime("%Y-%m-%d %H:%M，周" + "一二三四五六日"[datetime.now().weekday()]),
     )
 
@@ -728,6 +767,20 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
                     )
                 except Exception as e:
                     print(f"[Memory] ⚠️ 观察记录失败: {e}", flush=True)
+        # to_user 的对话信号：说话人对目标用户的 observed_sentiment
+        if addressed_to == "to_user" and target_user_id and target_user_id != speaker_id:
+            try:
+                sentiment = 0.2
+                if any(w in user_message for w in _NEGATIVE_WORDS):
+                    sentiment = -0.5
+                database.update_observed_sentiment(speaker_id, target_user_id, sentiment)
+                print(
+                    f"[Relation] 👀 对话信号: {speaker_id[:8]} 对 {target_user_id[:8]} "
+                    f"sentiment={sentiment:+.2f}",
+                    flush=True,
+                )
+            except Exception as e:
+                print(f"[Memory] ⚠️ to_user 观察失败: {e}", flush=True)
 
         if mem_type not in ("fact", "event", "emotion"):
             mem_type = "fact"
@@ -745,6 +798,10 @@ async def extract_and_store(provider: LLMProvider, user_id: str, user_message: s
 
         if scope not in ("private", "shared"):
             scope = "private"
+
+        # to_user 场景：关于目标用户的信息一律 shared（公开对话里说的）
+        if addressed_to == "to_user" and target_user_id and subject_id == target_user_id:
+            scope = "shared"
 
         if scope == "private" and subject_id != user_id:
             print(f"[Memory] ⏭️ 跳过: 不能把别人的私密记忆存在自己名下", flush=True)

@@ -102,6 +102,26 @@ def _init_tables():
         CREATE INDEX IF NOT EXISTS idx_feedback_tier ON feedback(value_tier, created_at);
         CREATE INDEX IF NOT EXISTS idx_feedback_manual ON feedback(manual_rating);
         
+        CREATE TABLE IF NOT EXISTS rooms (
+            room_id        TEXT PRIMARY KEY,
+            room_name      TEXT NOT NULL,
+            owner_user_id  TEXT NOT NULL,
+            status         TEXT DEFAULT 'active',
+            created_at     TEXT NOT NULL,
+            last_active_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS room_members (
+            room_id      TEXT NOT NULL,
+            user_id      TEXT NOT NULL,
+            joined_at    TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            status       TEXT DEFAULT 'active',
+            PRIMARY KEY (room_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_room_members_active
+            ON room_members(room_id, status, last_seen_at);
+
         CREATE TABLE IF NOT EXISTS workspace_topics (
             topic_id        TEXT PRIMARY KEY,
             user_id         TEXT NOT NULL,
@@ -185,6 +205,17 @@ def _init_tables():
             created_at     TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS conversation_summaries (
+            summary_id   TEXT PRIMARY KEY,
+            room_id      TEXT NOT NULL,
+            start_id     INTEGER NOT NULL,
+            end_id       INTEGER NOT NULL,
+            summary      TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_conv_summary_room
+            ON conversation_summaries(room_id, start_id, end_id);
+
     """)
 
     conn.execute(
@@ -260,6 +291,34 @@ def _init_tables():
             print("[Memory] 🔧 迁移：llm_traces 新增 message_id 列", flush=True)
     except Exception as e:
         print(f"[Memory] ⚠️ 迁移 llm_traces.message_id 失败: {e}", flush=True)
+
+    # 迁移：conversation_history 加房间相关字段
+    try:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(conversation_history)").fetchall()]
+        for col, ddl in [
+            ("room_id", "ALTER TABLE conversation_history ADD COLUMN room_id TEXT DEFAULT ''"),
+            ("is_addressed_to_ai", "ALTER TABLE conversation_history ADD COLUMN is_addressed_to_ai INTEGER DEFAULT 0"),
+            ("utterance_type", "ALTER TABLE conversation_history ADD COLUMN utterance_type TEXT DEFAULT ''"),
+            ("should_ai_respond", "ALTER TABLE conversation_history ADD COLUMN should_ai_respond INTEGER DEFAULT NULL"),
+            ("summary", "ALTER TABLE conversation_history ADD COLUMN summary TEXT DEFAULT ''"),
+            ("ai_responded", "ALTER TABLE conversation_history ADD COLUMN ai_responded INTEGER DEFAULT 0"),
+        ]:
+            if col not in cols:
+                conn.execute(ddl)
+                print(f"[Memory] 🔧 迁移：conversation_history 新增 {col} 列", flush=True)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conv_room ON conversation_history(room_id, id)"
+        )
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 conversation_history 失败: {e}", flush=True)
+
+    # 初始化默认房间（第一个角色初次对话直接进入）
+    conn.execute(
+        "INSERT OR IGNORE INTO rooms "
+        "(room_id, room_name, owner_user_id, status, created_at, last_active_at) "
+        "VALUES ('room_default', '渊鸢的房间', 'ai_self', 'active', ?, ?)",
+        (_now(), _now()),
+    )
 
     conn.commit()
 
@@ -539,15 +598,195 @@ def list_behaviors(limit: int = 20) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-# ========== 对话历史（短期记忆） ==========
+# ========== 房间 ==========
 
-def append_conversation(session_id: str, user_id: str, role: str, content: str):
+def get_or_create_default_room() -> dict:
     conn = get_conn()
+    row = conn.execute("SELECT * FROM rooms WHERE room_id = 'room_default'").fetchone()
+    if row:
+        return dict(row)
+    now = _now()
     conn.execute(
-        "INSERT INTO conversation_history (session_id, user_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
-        (session_id, user_id, role, content, _now()),
+        "INSERT INTO rooms (room_id, room_name, owner_user_id, status, created_at, last_active_at) "
+        "VALUES ('room_default', '渊鸢的房间', 'ai_self', 'active', ?, ?)",
+        (now, now),
     )
     conn.commit()
+    return {"room_id": "room_default", "room_name": "渊鸢的房间", "owner_user_id": "ai_self", "status": "active"}
+
+
+def create_room(owner_user_id: str, room_name: str) -> str:
+    conn = get_conn()
+    rid = str(uuid.uuid4())
+    now = _now()
+    conn.execute(
+        "INSERT INTO rooms (room_id, room_name, owner_user_id, status, created_at, last_active_at) "
+        "VALUES (?, ?, ?, 'active', ?, ?)",
+        (rid, room_name, owner_user_id, now, now),
+    )
+    conn.commit()
+    return rid
+
+
+def get_room(room_id: str) -> dict | None:
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (room_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_active_rooms(limit: int = 20) -> list[dict]:
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM rooms WHERE status = 'active' ORDER BY last_active_at DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def touch_room(room_id: str) -> None:
+    conn = get_conn()
+    conn.execute("UPDATE rooms SET last_active_at = ? WHERE room_id = ?", (_now(), room_id))
+    conn.commit()
+
+
+def join_room(room_id: str, user_id: str) -> bool:
+    """返回 True 表示首次进入（之前不在房间）"""
+    conn = get_conn()
+    existing = conn.execute(
+        "SELECT 1 FROM room_members WHERE room_id = ? AND user_id = ? AND status = 'active'",
+        (room_id, user_id),
+    ).fetchone()
+    is_new = existing is None
+    now = _now()
+    conn.execute(
+        "INSERT INTO room_members (room_id, user_id, joined_at, last_seen_at, status) "
+        "VALUES (?, ?, ?, ?, 'active') "
+        "ON CONFLICT(room_id, user_id) DO UPDATE SET status = 'active'",
+        (room_id, user_id, now, now),
+    )
+    conn.commit()
+    touch_room(room_id)
+    return is_new
+
+
+def leave_room(room_id: str, user_id: str) -> None:
+    conn = get_conn()
+    conn.execute(
+        "UPDATE room_members SET status = 'left', last_seen_at = ? "
+        "WHERE room_id = ? AND user_id = ?",
+        (_now(), room_id, user_id),
+    )
+    conn.commit()
+
+
+def touch_member(room_id: str, user_id: str) -> None:
+    conn = get_conn()
+    now = _now()
+    conn.execute(
+        "UPDATE room_members SET last_seen_at = ? WHERE room_id = ? AND user_id = ?",
+        (now, room_id, user_id),
+    )
+    conn.commit()
+    touch_room(room_id)
+
+
+def list_active_members(room_id: str, active_minutes: int = 30) -> list[dict]:
+    """最近 active_minutes 分钟内有活动、且未离开的成员"""
+    from datetime import timedelta
+    cutoff = (datetime.now() - timedelta(minutes=active_minutes)).isoformat()
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT m.user_id, m.last_seen_at, u.name AS user_name "
+        "FROM room_members m LEFT JOIN users u ON m.user_id = u.user_id "
+        "WHERE m.room_id = ? AND m.status = 'active' AND m.last_seen_at > ? "
+        "ORDER BY m.last_seen_at DESC",
+        (room_id, cutoff),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_user_current_room(user_id: str) -> str | None:
+    """用户当前所在房间（最近一次活跃的 active 房间）"""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT room_id FROM room_members "
+        "WHERE user_id = ? AND status = 'active' "
+        "ORDER BY last_seen_at DESC LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    return row["room_id"] if row else None
+
+def load_room_context(room_id: str, days: int = 3, limit: int = 40) -> dict:
+    """返回 {summaries: [...], messages: [...]}，messages 只含未压缩部分"""
+    from datetime import timedelta
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    conn = get_conn()
+
+    # 1. 该房间所有 summary
+    summaries = conn.execute(
+        "SELECT start_id, end_id, summary, created_at FROM conversation_summaries "
+        "WHERE room_id = ? ORDER BY end_id ASC",
+        (room_id,),
+    ).fetchall()
+
+    # 2. 未压缩的原始对话（id > 最大 end_id）
+    max_end = summaries[-1]["end_id"] if summaries else 0
+    rows = conn.execute(
+        "SELECT c.id, c.user_id, c.role, c.content, c.created_at, u.name AS user_name "
+        "FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
+        "WHERE c.room_id = ? AND c.id > ? AND c.created_at > ? "
+        "ORDER BY c.id ASC LIMIT ?",
+        (room_id, max_end, cutoff, limit),
+    ).fetchall()
+
+    return {
+        "summaries": [dict(s) for s in summaries],
+        "messages": [dict(r) for r in rows],
+    }
+
+def list_pending_respond(room_id: str, minutes: int = 30, limit: int = 3) -> list[dict]:
+    """最近 should_ai_respond=1 且未回应的消息"""
+    from datetime import timedelta
+    cutoff = (datetime.now() - timedelta(minutes=minutes)).isoformat()
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT c.id, c.user_id, c.role, c.content, c.created_at, u.name AS user_name "
+        "FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
+        "WHERE c.room_id = ? AND c.should_ai_respond = 1 "
+        "AND (c.ai_responded IS NULL OR c.ai_responded = 0) "
+        "AND c.created_at > ? ORDER BY c.id DESC LIMIT ?",
+        (room_id, cutoff, limit),
+    ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def mark_pending_responded(room_id: str) -> int:
+    """to_ai 回复后，把当前所有 should_ai_respond=1 的标已回应"""
+    conn = get_conn()
+    n = conn.execute(
+        "UPDATE conversation_history SET ai_responded = 1 "
+        "WHERE room_id = ? AND should_ai_respond = 1 "
+        "AND (ai_responded IS NULL OR ai_responded = 0)",
+        (room_id,),
+    ).rowcount
+    conn.commit()
+    return n
+
+# ========== 对话历史（短期记忆） ==========
+
+def append_conversation(session_id: str, user_id: str, role: str, content: str,
+                        room_id: str = "", is_addressed_to_ai: int = 0,
+                        utterance_type: str = "") -> int:
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO conversation_history "
+        "(session_id, user_id, role, content, room_id, is_addressed_to_ai, utterance_type, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (session_id, user_id, role, content, room_id or session_id,
+         is_addressed_to_ai, utterance_type, _now()),
+    )
+    conn.commit()
+    return cur.lastrowid
 
 
 def load_conversation(session_id: str, user_id: str, limit: int = 20) -> list[dict]:
@@ -563,16 +802,25 @@ def load_conversation(session_id: str, user_id: str, limit: int = 20) -> list[di
     ]
 
 
-def load_recent_conversations(session_id: str, days: int = 3, limit: int = 40) -> list[dict]:
+def load_recent_conversations(session_id: str = "", room_id: str = "", days: int = 3, limit: int = 40) -> list[dict]:
+    """按 session_id 或 room_id 查近期对话。room_id 优先。"""
     from datetime import timedelta
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
     conn = get_conn()
-    rows = conn.execute(
-        "SELECT c.user_id, c.role, c.content, c.created_at, u.name AS user_name "
-        "FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
-        "WHERE c.session_id = ? AND c.created_at > ? ORDER BY c.id DESC LIMIT ?",
-        (session_id, cutoff, limit),
-    ).fetchall()
+    if room_id:
+        rows = conn.execute(
+            "SELECT c.user_id, c.role, c.content, c.created_at, u.name AS user_name "
+            "FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
+            "WHERE c.room_id = ? AND c.created_at > ? ORDER BY c.id DESC LIMIT ?",
+            (room_id, cutoff, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT c.user_id, c.role, c.content, c.created_at, u.name AS user_name "
+            "FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
+            "WHERE c.session_id = ? AND c.created_at > ? ORDER BY c.id DESC LIMIT ?",
+            (session_id, cutoff, limit),
+        ).fetchall()
     return [dict(r) for r in reversed(rows)]
 
 

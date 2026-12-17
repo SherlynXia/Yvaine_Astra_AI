@@ -39,15 +39,15 @@ class ChatService:
     # ========== 内部工具 ==========
 
     @classmethod
-    def _get_or_create_conv(cls, session_id: str, user_id: str) -> ConversationStore:
+    def _get_or_create_conv(cls, session_id: str, user_id: str, room_id: str = "room_default") -> ConversationStore:
         conv_key = f"{session_id}:{user_id}"
         if conv_key not in cls.conversations:
             conv = ConversationStore(
                 max_turns=10, system_prompt=cls._system_prompt,
             )
-            conv.bind(session_id, user_id)
+            conv.bind(session_id, user_id, room_id=room_id)
             cls.conversations[conv_key] = conv
-            print(f"[Chat] 🆕 新建会话: {conv_key[:16]}...", flush=True)
+            print(f"[Chat] 🆕 新建会话: {conv_key[:16]}... room={room_id}", flush=True)
         return cls.conversations[conv_key]
 
     @classmethod
@@ -121,7 +121,7 @@ class ChatService:
 
         # 场景 2：用户提到 X 但关系未知
         users = conn.execute(
-            "SELECT user_id, name FROM users WHERE user_id != ? AND name != ''",
+            "SELECT user_id, name FROM users WHERE user_id != ? AND user_id != 'ai_self' AND name != ''",
             (user_id,),
         ).fetchall()
 
@@ -176,7 +176,11 @@ class ChatService:
         cls._relation_pending.pop(session_id, None)
 
     @classmethod
-    def _post_turn_tasks(cls, session_id: str, user_id: str, user_name: str, user_message: str, reply: str, message_id: str = "") -> None:
+    def _post_turn_tasks(
+        cls, session_id: str, user_id: str, user_name: str,
+        user_message: str, reply: str, message_id: str = "",
+        addressed_to: str = "to_ai", target_user_id: str = "",
+    ) -> None:
         """对话结束后的统一收尾"""
         # 1. 检查上一轮 pending 是否被回答
         pending = cls._relation_pending.get(session_id)
@@ -204,7 +208,10 @@ class ChatService:
         # 4. 异步任务：串行执行，避免并发触发 API 限流
         asyncio.create_task(
             extractor.extract_and_store(
-                cls._tool_provider, user_id, user_message, reply, message_id=message_id
+                cls._tool_provider, user_id, user_message, reply,
+                message_id=message_id,
+                addressed_to=addressed_to,
+                target_user_id=target_user_id,
             )
         )
 
@@ -274,11 +281,35 @@ class ChatService:
     # ========== 流式对话（核心） ==========
 
     @classmethod
-    async def chat_stream(cls, user_message: str, session_id: str = "", message_id: str = ""):
+    async def chat_stream(
+        cls, user_message: str, session_id: str = "", message_id: str = "",
+        addressed_to: str = "to_ai", target_user_id: str = "",
+        sem_cache: dict | None = None, no_reply: bool = False,
+    ):
         if not session_id:
             session_id = str(uuid.uuid4())
         if not message_id:
             message_id = str(uuid.uuid4())
+
+        # 非 to_ai：不生成对话，只触发 extract，yield 空 final 让前端重置
+        if no_reply:
+            try:
+                user_id = await user_manager.identify_user(session_id=session_id)
+                user = user_manager.get_current_user(user_id)
+                user_name = user.get("name") or "对方"
+                cls._post_turn_tasks(
+                    session_id, user_id, user_name, user_message, "",
+                    message_id=message_id,
+                    addressed_to=addressed_to,
+                    target_user_id=target_user_id,
+                )
+            except Exception as e:
+                print(f"[Chat] ⚠️ no_reply extract 失败: {e}", flush=True)
+            yield {
+                "type": "final", "text": "", "emotion": "冷静",
+                "session_id": session_id, "actions": [],
+            }
+            return
 
         if cls._chat_provider is None:
             text = "抱歉，我的大脑暂时离线了..."
@@ -291,13 +322,19 @@ class ChatService:
         user = user_manager.get_current_user(user_id)
         user_name = user.get("name") or "对方"
 
-        conv = cls._get_or_create_conv(session_id, user_id)
+        conv = cls._get_or_create_conv(session_id, user_id, room_id="room_default")
+
+        try:
+            database.touch_member("room_default", user_id)
+        except Exception as e:
+            print(f"[Chat] ⚠️ 心跳更新失败: {e}", flush=True)
 
         # ---- 记忆检索（类型安全，失败兜底为空串） ----
         memory_block = ""
         try:
             raw = await asyncio.to_thread(
-                retriever.build_memory_block, user_message, user_id, user_name, session_id
+                retriever.build_memory_block, user_message, user_id, user_name, session_id,
+                sem_cache=sem_cache,
             )
             if isinstance(raw, str):
                 memory_block = raw
@@ -320,7 +357,13 @@ class ChatService:
         else:
             print("[Chat] 🧠 注入记忆 0 条", flush=True)
 
-        conv.add("user", user_message)
+        _ut = sem_cache.get("utterance_type", {}) if sem_cache else {}
+        _ut_top = max(_ut, key=_ut.get) if _ut else ""
+        conv.add(
+            "user", user_message,
+            is_addressed_to_ai=(1 if addressed_to == "to_ai" else 0),
+            utterance_type=_ut_top,
+        )
 
         parser = ActionParser()
         collected_actions: list[str] = []
@@ -357,7 +400,22 @@ class ChatService:
         emotion = parser.emotion or "冷静"
         conv.add("assistant", reply)
 
-        cls._post_turn_tasks(session_id, user_id, user_name, user_message, reply, message_id=message_id)
+        # to_ai 回复后，把待回应的 should_ai_respond=1 标已回应
+        if addressed_to == "to_ai" and reply.strip() and "你可能该回应" in memory_block:
+            try:
+                n = database.mark_pending_responded("room_default")
+                ...
+                if n:
+                    print(f"[Chat] ✅ 标记已回应: {n} 条", flush=True)
+            except Exception as e:
+                print(f"[Chat] ⚠️ 标记已回应失败: {e}", flush=True)
+
+        cls._post_turn_tasks(
+            session_id, user_id, user_name, user_message, reply,
+            message_id=message_id,
+            addressed_to=addressed_to,
+            target_user_id=target_user_id,
+        )
 
         yield {
             "type": "final",

@@ -45,6 +45,8 @@ EMOTION_MAP = {
 
 # ========== 待评分消息缓存 ==========
 pending_feedback: dict[str, dict] = {}
+# 每个房间的上一句路由结果，用于回答继承
+last_route_by_room: dict[str, dict] = {}
 _MAX_PENDING = 100  # 最多缓存 100 条未评分消息
 
 class SentenceBuffer:
@@ -88,6 +90,10 @@ async def lifespan(app: FastAPI):
         from memory.lifecycle import lifecycle_loop
         asyncio.create_task(lifecycle_loop(ChatService._tool_provider, interval_hours=6.0))
         log("[Memory] 🧹 生命周期任务已启动（每 6 小时）")
+
+        from room.compressor import compress_loop
+        asyncio.create_task(compress_loop(ChatService._tool_provider, interval_minutes=10))
+        log("[Compressor] 📦 房间压缩任务已启动（每 10 分钟，10 分钟前 / 未压缩 ≥10 条触发）")
 
     # 2. ChromaDB 异步预热
     async def _warmup():
@@ -168,10 +174,21 @@ async def ws_chat(ws: WebSocket):
                 log(f"[Auth] 登录: {user.get('name')} ({user_id[:8]})")
                 current_user_id = user_id
                 current_user_name = user.get("name") or "对方"
+                # 加入默认房间
+                try:
+                    from memory import database
+                    is_new = database.join_room("room_default", user_id)
+                    if is_new:
+                        log(f"[Room] 🚪 {user.get('name')} 进入 room_default")
+                    else:
+                        log(f"[Room] 🔄 {user.get('name')} 已在 room_default，刷新心跳")
+                except Exception as e:
+                    log(f"[Room] ⚠️ 加入房间失败: {e}")
                 await ws.send_json({
                     "type": "login_ack",
                     "userId": user_id,
                     "name": user.get("name", ""),
+                    "roomId": "room_default",
                 })
                 continue
 
@@ -190,6 +207,16 @@ async def ws_chat(ws: WebSocket):
                     user = user_manager.create_user(name)
                     log(f"[Auth] 新建用户: {name}")
                     await ws.send_json({"type": "user_created", **user})
+                continue
+
+            # ---------- 主动离开房间 ----------
+            if msg.get("type") == "leave_room":
+                try:
+                    from memory import database
+                    database.leave_room("room_default", current_user_id)
+                    log(f"[Room] 🚪 {current_user_name} 离开 room_default")
+                except Exception as e:
+                    log(f"[Room] ⚠️ 离开房间失败: {e}")
                 continue
 
             # ---------- 评分消息 ----------
@@ -219,22 +246,131 @@ async def ws_chat(ws: WebSocket):
             if not user_text:
                 continue
 
-            # 同步当前用户（防止未登录直接聊的场景）
-            if current_user_id == "default":
-                current_user_id = await user_manager.identify_user(session_id=session_id)
-                user = user_manager.get_current_user(current_user_id)
-                current_user_name = user.get("name") or "对方"
+            # 消息路由：判断对谁说
+            from room.router import classify_message
+            try:
+                known_users = user_manager.list_users()
+            except Exception:
+                known_users = []
+            sem_for_route = {}
+            try:
+                from core.semantic_judge import judge_injection
+                sem_for_route = judge_injection(user_text)
+            except Exception:
+                pass
+            last_route = last_route_by_room.get("room_default")
+            # 算房间里其他活跃用户数（排除当前说话人和 AI）
+            other_active_count = 1  # 保守默认
+            try:
+                from memory import database as _db
+                active_members = _db.list_active_members("room_default", active_minutes=30)
+                other_active_count = sum(
+                    1 for m in active_members if m["user_id"] != current_user_id
+                )
+            except Exception as e:
+                log(f"[Room] ⚠️ 计算活跃成员失败: {e}")
+
+            route = classify_message(
+                user_text, current_user_id, known_users,
+                utterance_type=sem_for_route.get("utterance_type", {}),
+                last_message=last_route,
+                other_active_count=other_active_count,
+            )
+            log(f"[Room] 📍 路由: {route['addressed_to']} target={route['target_name']!r} "
+                f"conf={route['confidence']:.2f} other_active={other_active_count}")
+            # 存本次路由，供下一句继承
+            last_route_by_room["room_default"] = {
+                "speaker_id": current_user_id,
+                "addressed_to": route["addressed_to"],
+                "target_user_id": route["target_user_id"],
+            }
 
             log(f"[User] {user_text}")
+            message_id = str(uuid.uuid4())
 
-            # 流式接收 + 句子切分
+            is_no_reply = route["addressed_to"] != "to_ai"
+
+            # 每轮对话更新心跳
+            try:
+                from memory import database as _db
+                _db.touch_member("room_default", current_user_id)
+            except Exception as e:
+                log(f"[Room] ⚠️ 心跳更新失败: {e}")
+
+            conv_id = None
+            if is_no_reply:
+                try:
+                    from memory import database
+                    _ut = sem_for_route.get("utterance_type", {})
+                    _ut_top = max(_ut, key=_ut.get) if _ut else ""
+                    conv_id = database.append_conversation(
+                        session_id, current_user_id, "user", user_text,
+                        room_id="room_default",
+                        is_addressed_to_ai=0,
+                        utterance_type=_ut_top,
+                    )
+                except Exception as e:
+                    log(f"[Room] ⚠️ 写入房间历史失败: {e}")
+
+                # 异步 extract：to_user / to_all / unknown 也要提取记忆
+                if ChatService._tool_provider is not None:
+                    try:
+                        from memory import extractor
+                        asyncio.create_task(
+                            extractor.extract_and_store(
+                                ChatService._tool_provider,
+                                current_user_id,
+                                user_text,
+                                ai_reply="",
+                                message_id=message_id,
+                                addressed_to=route["addressed_to"],
+                                target_user_id=route["target_user_id"],
+                            )
+                        )
+                    except Exception as e:
+                        log(f"[Room] ⚠️ extract 调度失败: {e}")
+
+                # 异步打标
+                if conv_id and ChatService._tool_provider is not None:
+                    try:
+                        from room.watcher import mark_should_respond
+                        asyncio.create_task(
+                            mark_should_respond(
+                                ChatService._tool_provider,
+                                conv_id=conv_id,
+                                speaker_name=current_user_name,
+                                message=user_text,
+                                room_id="room_default",
+                            )
+                        )
+                    except Exception as e:
+                        log(f"[Watcher] ⚠️ 打标调度失败: {e}")
+
+                await ws.send_json({
+                    "type": "message",
+                    "text": "",
+                    "emotion": "冷静",
+                    "actions": [],
+                    "sessionId": session_id,
+                    "messageId": message_id,
+                })
+                continue
+
+            # ===== to_ai：正常走 chat_stream =====
+
+            # 流式接收 + 句子切分（to_ai 和 to_user 共用同一条链路，区别只在 no_reply）
             sentence_buf = SentenceBuffer()
             sentences: list[str] = []
             emotion = "冷静"
             actions: list[str] = []
-            message_id = str(uuid.uuid4())
 
-            async for event in ChatService.chat_stream(user_text, session_id, message_id=message_id):
+            async for event in ChatService.chat_stream(
+                user_text, session_id, message_id=message_id,
+                addressed_to=route["addressed_to"],
+                target_user_id=route["target_user_id"],
+                sem_cache=sem_for_route,
+                no_reply=is_no_reply,
+            ):
                 if event["type"] == "chunk":
                     sentences.extend(sentence_buf.feed(event["text"]))
                 elif event["type"] == "final":
@@ -246,29 +382,36 @@ async def ws_chat(ws: WebSocket):
 
             full_reply = "".join(sentences) if sentences else ""
             log(f"[渊鸢] {full_reply[:50]}... | 情绪: {emotion}")
+            # AI 回复后，把上一条路由标为"AI 刚说过话"，供下一句追问继承
+            if full_reply.strip():
+                last_route_by_room["room_default"] = {
+                    "speaker_id": "ai_self",
+                    "addressed_to": "to_ai",
+                    "target_user_id": current_user_id,
+                }
 
             # 情绪映射
             tts_emotion = EMOTION_MAP.get(emotion, "")
 
-            # 缓存反馈上下文
-            feedback_context = {
-                "message_id": message_id,
-                "session_id": session_id,
-                "user_id": current_user_id,
-                "user_message": user_text,
-                "ai_reply": full_reply,
-                "emotion": emotion,
-                "tts_emotion": tts_emotion,
-            }
-            pending_feedback[message_id] = feedback_context
-            while len(pending_feedback) > _MAX_PENDING:
-                oldest = next(iter(pending_feedback))
-                del pending_feedback[oldest]
+            # 只有 to_ai 且有实际回复，才进 feedback 和 pending_feedback
+            if not is_no_reply and full_reply.strip():
+                feedback_context = {
+                    "message_id": message_id,
+                    "session_id": session_id,
+                    "user_id": current_user_id,
+                    "user_message": user_text,
+                    "ai_reply": full_reply,
+                    "emotion": emotion,
+                    "tts_emotion": tts_emotion,
+                }
+                pending_feedback[message_id] = feedback_context
+                while len(pending_feedback) > _MAX_PENDING:
+                    oldest = next(iter(pending_feedback))
+                    del pending_feedback[oldest]
+                save_auto_candidate(feedback_context)
 
-            # 自动熵筛选：每条对话都打分，过筛的写入 feedback 候选池
-            save_auto_candidate(feedback_context)
 
-            # 发送完整文本（前端一次性显示）
+            # 发送完整文本（to_user 时 full_reply 为空，前端不渲染气泡，只重置 isTyping）
             await ws.send_json({
                 "type": "message",
                 "text": full_reply,
@@ -277,6 +420,7 @@ async def ws_chat(ws: WebSocket):
                 "sessionId": session_id,
                 "messageId": message_id,
             })
+
 
             # 逐句合成 TTS 并按顺序发送
             total = len(sentences)

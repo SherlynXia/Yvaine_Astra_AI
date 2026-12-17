@@ -16,15 +16,17 @@ def _format_gap(prev: datetime, curr: datetime) -> str:
 class ConversationStore:
     def __init__(self, max_turns: int = 10, system_prompt: str = ""):
         self.history: list[dict] = []
-        self.summaries: list[str] = []  
+        self.summaries: list[str] = []
         self.max_turns = max_turns
         self.system_prompt = system_prompt
         self.session_id: str = ""
         self.user_id: str = ""
+        self.room_id: str = ""
 
-    def bind(self, session_id: str, user_id: str):
+    def bind(self, session_id: str, user_id: str, room_id: str = ""):
         self.session_id = session_id
         self.user_id = user_id
+        self.room_id = room_id or session_id
         try:
             loaded = database.load_conversation(
                 session_id, user_id, limit=self.max_turns * 2
@@ -39,7 +41,7 @@ class ConversationStore:
         except Exception as e:
             print(f"[Chat] ⚠️ 加载对话历史失败: {e}", flush=True)
 
-    def add(self, role: str, content: str):
+    def add(self, role: str, content: str, is_addressed_to_ai: int = 1, utterance_type: str = ""):
         self.history.append({
             "role": role,
             "content": content,
@@ -47,26 +49,18 @@ class ConversationStore:
         })
         max_len = self.max_turns * 2
 
-        # 超过上限 4 条（2 轮）才触发压缩
+        # 超过上限 4 条（2 轮）直接丢最早的 4 条，摘要由 room.compressor 在 SQLite 层做
         if len(self.history) > max_len + 4:
-            overflow = self.history[:4]
             self.history = self.history[4:]
-
-            try:
-                import asyncio
-                from . import summarizer
-                loop = asyncio.get_running_loop()
-                loop.create_task(
-                    summarizer.compress_to_memory(self, overflow)
-                )
-            except Exception as e:
-                print(f"[Chat] ⚠️ 触发压缩失败: {e}", flush=True)
 
         # 持久化到 conversation_history
         if self.session_id and self.user_id:
             try:
                 database.append_conversation(
-                    self.session_id, self.user_id, role, content
+                    self.session_id, self.user_id, role, content,
+                    room_id=self.room_id,
+                    is_addressed_to_ai=is_addressed_to_ai,
+                    utterance_type=utterance_type,
                 )
             except Exception as e:
                 print(f"[Chat] ⚠️ 写入对话历史失败: {e}", flush=True)

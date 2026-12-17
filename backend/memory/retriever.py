@@ -65,6 +65,7 @@ def retrieve_user_memories(
     current_user_id: str,
     top_k: int = 5,
     max_chars: int = 300,
+    similarity_threshold: float = 0.4,
 ) -> list[dict]:
     """用户记忆：自己的 private + 与他相关的 shared"""
     candidates = []
@@ -102,17 +103,20 @@ def retrieve_user_memories(
     scored = []
     for c in unique:
         similarity = 1.0 - c["distance"]
-        if similarity < 0.4:
+        if similarity < similarity_threshold:
             continue
         meta = database.get_user_memory(c["memory_id"])
         if not meta:
             continue
-        # pending / superseded 不注入（pending 等后台融合，superseded 已被取代）
-        if meta.get("status", "consolidated") != "consolidated":
+        # superseded 永久不注入；pending_consolidate 降权注入
+        mem_status = meta.get("status", "consolidated")
+        if mem_status == "superseded":
             continue
         scope = meta.get("scope") or "private"
         imp = meta.get("importance", 0.5)
         score = similarity * (0.5 + imp) * SCOPE_WEIGHT.get(scope, 0.85)
+        if mem_status == "pending_consolidate":
+            score *= 0.7
         scored.append({
             "memory_id": meta["memory_id"],
             "content": meta["content"],
@@ -240,44 +244,41 @@ def retrieve_behaviors(query: str, current_user_id: str, top_k: int = 5) -> list
 
 
 # ========== 短期记忆 ==========
-def _short_term_block(
-    session_id: str,
-    current_user_id: str,
-    days: int = 3,
-    max_chars: int = 800,
-) -> str:
-    if not session_id:
+def _short_term_block(room_id: str, current_user_id: str, max_chars: int = 800, days: int = 3) -> str:
+    """房间内其他人的近期对话 + 30 分钟前的压缩摘要"""
+    if not room_id:
         return ""
     try:
-        rows = database.load_recent_conversations(session_id, days=days, limit=40)
-        # 只保留其他用户说的话，当前用户的话由 ConversationStore.history 负责
-        rows = [r for r in rows if r["user_id"] != current_user_id]
+        ctx = database.load_room_context(room_id, days=days, limit=40)
     except Exception as e:
-        print(f"[Memory] ⚠️ 加载短期记忆失败: {e}", flush=True)
-        return ""
-    if not rows:
+        print(f"[Memory] ⚠️ 加载房间上下文失败: {e}", flush=True)
         return ""
 
-    # 从新到旧累加（rows 是旧→新，reversed 后变新→旧），优先保留最近的
-    lines = []
-    total = 0
-    for r in reversed(rows):
-        name = r["user_name"] or (r["user_id"][:8] if r["user_id"] != "ai_self" else "渊鸢")
-        speaker = name if r["role"] == "user" else "渊鸢"
-        content = r["content"].replace("\n", " ").replace("\r", " ").strip()
-        rel = _relative_time(r["created_at"])
-        line = f"- [{rel}] {speaker}：{content[:60]}"
-        if total + len(line) > max_chars:
-            break
-        lines.append(line)
-        total += len(line)
+    parts = []
 
-    if not lines:
+    # 1. 压缩摘要（30 分钟前的对话）
+    if ctx.get("summaries"):
+        summary_lines = [f"- {s['summary']}" for s in ctx["summaries"][-5:]]
+        parts.append("【房间近期摘要（30 分钟前）】\n" + "\n".join(summary_lines))
+
+    # 2. 未压缩的近期对话（过滤当前用户）
+    msgs = [m for m in ctx.get("messages", []) if m["user_id"] != current_user_id]
+    if msgs:
+        lines = []
+        for r in msgs[-20:]:
+            name = r["user_name"] or r["user_id"][:8]
+            speaker = name if r["role"] == "user" else "渊鸢"
+            content = r["content"].replace("\n", " ").strip()[:60]
+            rel = _relative_time(r["created_at"])
+            lines.append(f"- [{rel}] {speaker}：{content}")
+        parts.append("【房间内其他人的近期对话】\n" + "\n".join(lines))
+
+    if not parts:
         return ""
-    # 反转回对话顺序（旧→新）
-    lines.reverse()
-    return "【房间内其他人的近期对话（当前对话人不在其中）】\n" + "\n".join(lines)
-
+    result = "\n\n".join(parts) + "\n"
+    if len(result) > max_chars:
+        result = result[:max_chars] + "…"
+    return result
 
 # ========== 组装 ==========
 def build_memory_block(
@@ -286,6 +287,7 @@ def build_memory_block(
     current_user_name: str = "对方",
     session_id: str = "",
     max_total_chars: int = 1200,
+    sem_cache: dict | None = None,
 ) -> str:
     """
     按需注入：组装层，不碰概率、不碰阈值。
@@ -295,8 +297,8 @@ def build_memory_block(
 
     parts = []
 
-    # 语义信号
-    sem = judge_injection(query)
+    # 语义信号：有缓存用缓存，避免重复调 Ruhui
+    sem = sem_cache if sem_cache else judge_injection(query)
     known_names = _get_known_names(current_user_id)
     has_known_name = _has_name_in_query(query, known_names)
 
@@ -321,6 +323,47 @@ def build_memory_block(
         flush=True,
     )
 
+    # 0. 房间内当前活跃的人（最近 30 分钟说过话的成员）
+    try:
+        members = database.list_active_members("room_default", active_minutes=30)
+        member_ids = {m["user_id"] for m in members}
+        member_lines = []
+        if current_user_id not in member_ids:
+            member_lines.append(f"- {current_user_name}（你，刚进来）")
+        for m in members:
+            name = m.get("user_name") or m["user_id"][:8]
+            rel = _relative_time(m["last_seen_at"])
+            if m["user_id"] == current_user_id:
+                member_lines.append(f"- {name}（你，{rel}说过话）")
+            else:
+                member_lines.append(f"- {name}（{rel}说过话）")
+        member_lines.append("- 渊鸢（你）")
+        if member_lines:
+            parts.append(
+                "【房间内当前活跃的人】（这是你对房间的感知，不要直接念出\"名单\"这个词，用自然的话回答）\n"
+                + "\n".join(member_lines)
+            )
+            print(f"[Retriever] 👥 活跃成员: {len(members) + (1 if current_user_id not in member_ids else 0)} 人", flush=True)
+    except Exception as e:
+        print(f"[Retriever] ⚠️ 加载房间成员失败: {e}", flush=True)
+
+    # 0.5 最近 should_ai_respond=1 的消息，提示 AI 该回应
+    try:
+        pending = database.list_pending_respond("room_default", minutes=30, limit=3)
+        if pending:
+            lines = []
+            for r in pending:
+                name = r["user_name"] or r["user_id"][:8]
+                rel = _relative_time(r["created_at"])
+                lines.append(f"- [{rel}] {name}：{r['content'][:80]}")
+            parts.append(
+                "【你可能该回应的消息】（这些是房间里别人说的，你之前判断过值得插话，还没回应）\n"
+                + "\n".join(lines)
+            )
+            print(f"[Retriever] 💬 待回应消息: {len(pending)} 条", flush=True)
+    except Exception as e:
+        print(f"[Retriever] ⚠️ 加载待回应消息失败: {e}", flush=True)
+
     # 1. 核心事实（永远注入）
     core = database.get_core_memories(current_user_id, limit=5)
     if core:
@@ -329,10 +372,25 @@ def build_memory_block(
         )
         parts.append(f"【关于「{current_user_name}」的核心事实】\n{core_lines}")
 
-    # 2. 话题相关用户记忆
+    # 2. 话题相关用户记忆（指代旧话题时提高检索权重）
     core_ids = {m["memory_id"] for m in core}
+    ref_prob = float(sem.get("utterance_type", {}).get("指代旧话题", 0.0))
+    if ref_prob >= 0.3:
+        rec_top_k, rec_max_chars, rec_sim = 8, 500, 0.3
+        print(
+            f"[Retriever] 🔙 指代旧话题({ref_prob:.2f})，提高旧记忆检索权重 "
+            f"top_k={rec_top_k} sim={rec_sim}",
+            flush=True,
+        )
+    else:
+        rec_top_k, rec_max_chars, rec_sim = 5, 300, 0.4
+
     topic = [
-        m for m in retrieve_user_memories(query, current_user_id)
+        m for m in retrieve_user_memories(
+            query, current_user_id,
+            top_k=rec_top_k, max_chars=rec_max_chars,
+            similarity_threshold=rec_sim,
+        )
         if m["memory_id"] not in core_ids
     ]
     if topic:
@@ -373,35 +431,39 @@ def build_memory_block(
     else:
         print(f"[Retriever] ⏭️ 跳过关系段（rel_score={decision['relation_score']:.2f} < 0.4）", flush=True)
 
-    # 7. 短期记忆：多用户房间才注入，单人 session 省 token
+    # 7. 短期记忆：独立拼，不参与 max_total_chars 截断（是房间感知的核心）
+    short_term_str = ""
     try:
         conn = database.get_conn()
         user_count = conn.execute(
             "SELECT COUNT(DISTINCT user_id) FROM conversation_history "
-            "WHERE session_id = ? AND created_at > datetime('now', '-3 days')",
-            (session_id,),
+            "WHERE room_id = 'room_default' AND created_at > datetime('now', '-3 days')",
         ).fetchone()[0]
     except Exception:
         user_count = 0
 
     if user_count >= 2:
-        short_term = _short_term_block(session_id, current_user_id, max_chars=500)
+        short_term = _short_term_block("room_default", current_user_id, max_chars=500)
         if short_term:
-            parts.append(short_term)
+            short_term_str = short_term
             print(f"[Retriever] 📎 注入短期记忆（多用户房间，{user_count} 人）", flush=True)
     elif user_count == 1:
         print(f"[Retriever] ⏭️ 跳过短期记忆（单用户 session）", flush=True)
 
-    if not parts:
-        return ""
-
-    # 兜底：总长超过上限时从低优先级段开始删
+    # 截断只作用于“记忆类”段（核心事实/相关/理解/经验/工作/关系）
     while parts and sum(len(p) for p in parts) > max_total_chars:
         removed = parts.pop()
         print(f"[Retriever] ✂️ 截断低优先级段（{len(removed)} 字）", flush=True)
 
-    if not parts:
+    if not parts and not short_term_str:
         return ""
-    result = "\n\n" + "\n\n".join(parts) + "\n"
-    print(f"[Retriever] 📄 memory_block: {len(result)} 字 / {len(parts)} 段", flush=True)
+
+    result = ""
+    if parts:
+        result += "\n\n" + "\n\n".join(parts) + "\n"
+    if short_term_str:
+        result += "\n" + short_term_str + "\n"
+
+    seg_count = len(parts) + (1 if short_term_str else 0)
+    print(f"[Retriever] 📄 memory_block: {len(result)} 字 / {seg_count} 段", flush=True)
     return result

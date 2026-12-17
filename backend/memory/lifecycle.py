@@ -219,6 +219,7 @@ async def lifecycle_loop(provider, interval_hours: float = 6.0):
             except Exception as e:
                 print(f"[Consolidate] ⚠️ 融合队列失败: {e}", flush=True)
 
+
             # 每轮都尝试反思，should_reflect 内部按「自上次反思后的新增量」判断，天然幂等
             users = database.get_conn().execute(
                 "SELECT DISTINCT user_id FROM user_memories WHERE user_id != 'ai_self'"
