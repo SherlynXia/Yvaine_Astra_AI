@@ -427,22 +427,7 @@ class TTSBidirectionalService:
                 await ws.send(frame)
                 _log("[TTS-BiDi] 📤 已发送 TaskRequest")
 
-                # ---- 6. 发送 FinishSession (event=102) ----
-                finish_session_body = {
-                    "user": {"uid": "yvaine_user"},
-                    "event": 102,
-                    "namespace": "BidirectionalTTS",
-                }
-                frame = cls._build_frame(
-                    json.dumps(finish_session_body).encode("utf-8"),
-                    event_code=102,
-                    session_id=session_id,
-                    connection_type=False
-                )
-                await ws.send(frame)
-                _log("[TTS-BiDi] 📤 已发送 FinishSession")
-
-                # ---- 7. 接收音频和元数据 ----
+                # ---- 6. 接收音频和元数据 ----
                 _log("[TTS-BiDi] ⏳ 开始接收音频...")
                 recv_count = 0
                 session_finished = False
@@ -520,6 +505,24 @@ class TTSBidirectionalService:
                     if recv_count > 10000:
                         _log("[TTS-BiDi] ⚠️ 接收帧数超过上限，强制结束")
                         break
+
+                # ---- 7. 收到 SessionFinished 之后再发 FinishSession ----
+                try:
+                    finish_session_body = {
+                        "user": {"uid": "yvaine_user"},
+                        "event": 102,
+                        "namespace": "BidirectionalTTS",
+                    }
+                    frame = cls._build_frame(
+                        json.dumps(finish_session_body).encode("utf-8"),
+                        event_code=102,
+                        session_id=session_id,
+                        connection_type=False
+                    )
+                    await ws.send(frame)
+                    _log("[TTS-BiDi] 📤 已发送 FinishSession（会话后置）")
+                except Exception as e:
+                    _log(f"[TTS-BiDi] ⚠️ 发送 FinishSession 失败: {e}")   
 
                 # ---- 8. 发送 FinishConnection (event=2) ----
                 try:

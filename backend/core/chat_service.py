@@ -22,6 +22,7 @@ class ChatService:
     _relation_pending: dict[str, str] = {}        # session_id → 待回答的目标名字
     # key = f"{session_id}:{user_id}"
     conversations: dict[str, ConversationStore] = {}
+    _global_lock: asyncio.Lock | None = None
 
     # ========== 配置 ==========
 
@@ -49,6 +50,23 @@ class ChatService:
             cls.conversations[conv_key] = conv
             print(f"[Chat] 🆕 新建会话: {conv_key[:16]}... room={room_id}", flush=True)
         return cls.conversations[conv_key]
+
+    @classmethod
+    def _get_global_lock(cls) -> asyncio.Lock:
+        """全局串行锁：AI 唯一，同一时刻只处理一件事"""
+        if cls._global_lock is None:
+            cls._global_lock = asyncio.Lock()
+        return cls._global_lock
+
+    @classmethod
+    def _strip_pending_section(cls, text: str) -> str:
+        """proactive 路径专用：只去掉含 '你可能该回应' 的那一段。
+        memory_block 用 【...】 作段落标题，按 【 分段处理。"""
+        if "你可能该回应" not in text:
+            return text
+        parts = re.split(r"(?m)^(?=【)", text)
+        kept = [p for p in parts if "你可能该回应" not in p]
+        return "".join(kept).strip()
 
     @classmethod
     def _build_identity_prefix(
@@ -180,21 +198,20 @@ class ChatService:
         cls, session_id: str, user_id: str, user_name: str,
         user_message: str, reply: str, message_id: str = "",
         addressed_to: str = "to_ai", target_user_id: str = "",
+        is_proactive: bool = False,
     ) -> None:
         """对话结束后的统一收尾"""
-        # 1. 检查上一轮 pending 是否被回答
+        # 1-3 段保持原样 ...
         pending = cls._relation_pending.get(session_id)
         if pending:
             cls._try_resolve_pending(session_id, user_id, user_message, pending)
 
-        # 2. 检测 AI 这轮是否问了关系
         m = re.search(r"你和([^\s，。,.!！?？]{1,20})是什么关系", reply)
         if m:
             target = m.group(1).strip()
             cls._relation_pending[session_id] = target
             print(f"[Chat] 🤔 AI 询问关系: {target}（等待用户回答）", flush=True)
 
-        # 3. 关系更新（每轮三维 + 正则兜底识别）
         try:
             relationship.update_after_turn(user_id, user_message, reply)
         except Exception as e:
@@ -205,15 +222,17 @@ class ChatService:
         except Exception as e:
             print(f"[Chat] ⚠️ 关系识别失败: {e}", flush=True)
 
-        # 4. 异步任务：串行执行，避免并发触发 API 限流
-        asyncio.create_task(
-            extractor.extract_and_store(
-                cls._tool_provider, user_id, user_message, reply,
-                message_id=message_id,
-                addressed_to=addressed_to,
-                target_user_id=target_user_id,
+        # 4. 异步 extract：proactive 路径跳过（触发源的 extract 已在 main.py no_reply 里跑过）
+        if not is_proactive:
+            print(f"[Chat] 🔍 调度 extract: msg={user_message[:30]!r} reply={reply[:20]!r}", flush=True)
+            asyncio.create_task(
+                extractor.extract_and_store(
+                    cls._tool_provider, user_id, user_message, reply,
+                    message_id=message_id,
+                    addressed_to=addressed_to,
+                    target_user_id=target_user_id,
+                )
             )
-        )
 
     @classmethod
     async def _run_tool_tasks(cls, user_id, user_name, user_message, reply):
@@ -283,13 +302,19 @@ class ChatService:
     @classmethod
     async def chat_stream(
         cls, user_message: str, session_id: str = "", message_id: str = "",
-        addressed_to: str = "to_ai", target_user_id: str = "",
-        sem_cache: dict | None = None, no_reply: bool = False,
+        addressed_to: str = "to_ai", target_user_id: str = "", sem_cache: dict | None = None,
+        no_reply: bool = False,
+        room_id: str = "room_default",
+        proactive_conv_id: int | None = None,
+        proactive_speaker: dict | None = None,
+        caller_holds_lock: bool = False,
     ):
         if not session_id:
             session_id = str(uuid.uuid4())
         if not message_id:
             message_id = str(uuid.uuid4())
+
+        is_proactive = proactive_conv_id is not None
 
         # 非 to_ai：不生成对话，只触发 extract，yield 空 final 让前端重置
         if no_reply:
@@ -318,112 +343,162 @@ class ChatService:
                    "session_id": session_id, "actions": []}
             return
 
-        user_id = await user_manager.identify_user(session_id=session_id)
-        user = user_manager.get_current_user(user_id)
-        user_name = user.get("name") or "对方"
-
-        conv = cls._get_or_create_conv(session_id, user_id, room_id="room_default")
-
-        try:
-            database.touch_member("room_default", user_id)
-        except Exception as e:
-            print(f"[Chat] ⚠️ 心跳更新失败: {e}", flush=True)
-
-        # ---- 记忆检索（类型安全，失败兜底为空串） ----
-        memory_block = ""
-        try:
-            raw = await asyncio.to_thread(
-                retriever.build_memory_block, user_message, user_id, user_name, session_id,
-                sem_cache=sem_cache,
-            )
-            if isinstance(raw, str):
-                memory_block = raw
-            elif raw is not None:
-                print(f"[Chat] ⚠️ build_memory_block 返回非 str: {type(raw).__name__}", flush=True)
-        except Exception as e:
-            import traceback
-            print(f"[Chat] ⚠️ 记忆检索失败（继续对话）: {e}", flush=True)
-            traceback.print_exc()
-
-        identity_prefix = cls._build_identity_prefix(session_id, user_id, user_name) or ""
-        relation_hint = cls._build_relation_hint(session_id, user_id, user_message)
-
-        original_prompt = conv.system_prompt or ""
-        conv.system_prompt = original_prompt + identity_prefix + relation_hint + memory_block
-
-        if memory_block:
-            print(f"[Chat] 🧠 注入记忆 {memory_block.count('- ')} 条，{len(memory_block)} 字", flush=True)
-            print(f"[Chat] 📄 memory_block:\n{memory_block}", flush=True)
-        else:
-            print("[Chat] 🧠 注入记忆 0 条", flush=True)
-
-        _ut = sem_cache.get("utterance_type", {}) if sem_cache else {}
-        _ut_top = max(_ut, key=_ut.get) if _ut else ""
-        conv.add(
-            "user", user_message,
-            is_addressed_to_ai=(1 if addressed_to == "to_ai" else 0),
-            utterance_type=_ut_top,
-        )
-
-        parser = ActionParser()
-        collected_actions: list[str] = []
-        full_clean = ""
+        # ===== 全局锁：AI 唯一 =====
+        lock = cls._get_global_lock()
+        lock_acquired = False
+        if not caller_holds_lock:
+            await lock.acquire()
+            lock_acquired = True
 
         try:
-            async for chunk in cls._chat_provider.chat_stream(conv.get_messages(), max_tokens=800):
-                clean, acts = parser.feed(chunk)
-                for a in acts:
-                    tag = map_action_to_live2d(a)
-                    if tag and tag not in collected_actions:
-                        collected_actions.append(tag)
-                if clean:
-                    full_clean += clean
-                    yield {"type": "chunk", "text": clean}
-        except Exception as e:
-            print(f"[Chat] ❌ Stream 失败: {e}", flush=True)
-            yield {"type": "final", "text": "思绪有些混乱...", "emotion": "疑惑",
-                   "session_id": session_id, "actions": []}
-            return
-        finally:
-            conv.system_prompt = original_prompt
+            # ===== 对话对象识别 =====
+            if is_proactive and proactive_speaker:
+                user_id = proactive_speaker["user_id"]
+                user_name = proactive_speaker["user_name"]
+                session_id = proactive_speaker["session_id"]
+            else:
+                user_id = await user_manager.identify_user(session_id=session_id)
+                user = user_manager.get_current_user(user_id)
+                user_name = user.get("name") or "对方"
 
-        tail, tail_acts = parser.flush()
-        for a in tail_acts:
-            tag = map_action_to_live2d(a)
-            if tag and tag not in collected_actions:
-                collected_actions.append(tag)
-        if tail:
-            full_clean += tail
-            yield {"type": "chunk", "text": tail}
+            conv = cls._get_or_create_conv(session_id, user_id, room_id=room_id)
 
-        reply = full_clean.strip()
-        emotion = parser.emotion or "冷静"
-        conv.add("assistant", reply)
-
-        # to_ai 回复后，把待回应的 should_ai_respond=1 标已回应
-        if addressed_to == "to_ai" and reply.strip() and "你可能该回应" in memory_block:
             try:
-                n = database.mark_pending_responded("room_default")
-                ...
-                if n:
-                    print(f"[Chat] ✅ 标记已回应: {n} 条", flush=True)
+                database.touch_member(room_id, user_id)
             except Exception as e:
-                print(f"[Chat] ⚠️ 标记已回应失败: {e}", flush=True)
+                print(f"[Chat] ⚠️ 心跳更新失败: {e}", flush=True)
 
-        cls._post_turn_tasks(
-            session_id, user_id, user_name, user_message, reply,
-            message_id=message_id,
-            addressed_to=addressed_to,
-            target_user_id=target_user_id,
-        )
+            # ---- 记忆检索 ----
+            memory_block = ""
+            try:
+                raw = await asyncio.to_thread(
+                    retriever.build_memory_block, user_message, user_id, user_name, session_id,
+                    sem_cache=sem_cache,
+                )
+                if isinstance(raw, str):
+                    memory_block = raw
+                    if is_proactive:
+                        memory_block = cls._strip_pending_section(memory_block)
+                elif raw is not None:
+                    print(f"[Chat] ⚠️ build_memory_block 返回非 str: {type(raw).__name__}", flush=True)
+            except Exception as e:
+                import traceback
+                print(f"[Chat] ⚠️ 记忆检索失败（继续对话）: {e}", flush=True)
+                traceback.print_exc()
 
-        yield {
-            "type": "final",
-            "text": reply,
-            "emotion": emotion,
-            "session_id": session_id,
-            "actions": collected_actions,
-        }
+            identity_prefix = cls._build_identity_prefix(session_id, user_id, user_name) or ""
+            relation_hint = cls._build_relation_hint(session_id, user_id, user_message)
+
+            original_prompt = conv.system_prompt or ""
+            conv.system_prompt = original_prompt + identity_prefix + relation_hint + memory_block
+
+            if memory_block:
+                print(f"[Chat] 🧠 注入记忆 {memory_block.count('- ')} 条，{len(memory_block)} 字", flush=True)
+                print(f"[Chat] 📄 memory_block:\n{memory_block}", flush=True)
+            else:
+                print("[Chat] 🧠 注入记忆 0 条", flush=True)
+
+            _ut = sem_cache.get("utterance_type", {}) if sem_cache else {}
+            _ut_top = max(_ut, key=_ut.get) if _ut else ""
+
+            # proactive 路径用特殊的 "AI 主动注意到 X 说 Y" 消息，让 LLM 明确这是插话
+            if is_proactive:
+                proactive_note = (
+                    f"（你注意到 {user_name} 刚才在房间里说：{user_message}，想自然地插一句。）"
+                )
+                # 只作为临时 messages 传给 LLM，不进 conv.history
+                llm_messages = conv.get_messages() + [
+                    {"role": "user", "content": proactive_note}
+                ]
+            else:
+                conv.add(
+                    "user", user_message,
+                    is_addressed_to_ai=(1 if addressed_to == "to_ai" else 0),
+                    utterance_type=_ut_top,
+                )
+                llm_messages = conv.get_messages()
+
+            parser = ActionParser()
+            collected_actions: list[str] = []
+            full_clean = ""
+
+            try:
+                async for chunk in cls._chat_provider.chat_stream(llm_messages, max_tokens=800):
+                    clean, acts = parser.feed(chunk)
+                    for a in acts:
+                        tag = map_action_to_live2d(a)
+                        if tag and tag not in collected_actions:
+                            collected_actions.append(tag)
+                    if clean:
+                        full_clean += clean
+                        yield {"type": "chunk", "text": clean}
+            except Exception as e:
+                print(f"[Chat] ❌ Stream 失败: {e}", flush=True)
+                yield {"type": "final", "text": "思绪有些混乱...", "emotion": "疑惑",
+                       "session_id": session_id, "actions": []}
+                return
+            finally:
+                conv.system_prompt = original_prompt
+
+            tail, tail_acts = parser.flush()
+            for a in tail_acts:
+                tag = map_action_to_live2d(a)
+                if tag and tag not in collected_actions:
+                    collected_actions.append(tag)
+            if tail:
+                full_clean += tail
+                yield {"type": "chunk", "text": tail}
+
+            reply = full_clean.strip()
+            emotion = parser.emotion or "冷静"
+            conv.add("assistant", reply, persist=not is_proactive)
+
+
+            # ---- 标记 pending ----
+            if is_proactive:
+                # proactive 路径：精确标记触发源（chat_stream 内部 mark 更可靠，
+                # 即使后续 ws 推送失败，pending 也不会被重复触发）
+                try:
+                    n = database.mark_conv_responded(proactive_conv_id)
+                    if n:
+                        print(f"[Chat] ✅ 插话标记已回应: conv={proactive_conv_id}", flush=True)
+                except Exception as e:
+                    print(f"[Chat] ⚠️ 插话标记失败: {e}", flush=True)
+            elif addressed_to == "to_ai" and reply.strip() and "你可能该回应" in memory_block:
+                # to_ai 兜底路径：保持粗标记（等 retriever 改造后再精确化）
+                try:
+                    n = database.mark_pending_responded(room_id)
+                    if n:
+                        print(f"[Chat] ✅ 标记已回应: {n} 条", flush=True)
+                except Exception as e:
+                    print(f"[Chat] ⚠️ 标记已回应失败: {e}", flush=True)
+            else:
+                try:
+                    from room.compressor import maybe_trigger_compress
+                    asyncio.create_task(
+                        maybe_trigger_compress(cls._tool_provider, room_id)
+                    )
+                except Exception as e:
+                    print(f"[Chat] ⚠️ 压缩触发失败: {e}", flush=True)                
+
+            cls._post_turn_tasks(
+                session_id, user_id, user_name, user_message, reply,
+                message_id=message_id,
+                addressed_to=addressed_to,
+                target_user_id=target_user_id,
+                is_proactive=is_proactive,
+            )
+
+            yield {
+                "type": "final",
+                "text": reply,
+                "emotion": emotion,
+                "session_id": session_id,
+                "actions": collected_actions,
+            }
+        finally:
+            if lock_acquired:
+                lock.release()
 
     @classmethod
     async def _maybe_self_review(cls, session_id: str, user_id: str, user_name: str):

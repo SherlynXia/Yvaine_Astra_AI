@@ -30,7 +30,13 @@ Yvaine_Astra_AI/
 │   ├── core/
 │   │   ├── chat_service.py         # 编排层：记忆 + LLM + 情绪 + 动作
 │   │   ├── action_parser.py        # 流式剥离 () 中的动作描写
-│   │   └── semantic_judge.py       # Ruhui 语义判断（工作/关系/指令概率）
+│   │   ├── semantic_judge.py       # Ruhui 语义判断（工作/关系/指令概率）
+│   │   ├── sentence_buffer.py      # 流式句子切分（main 和 proactive 共用）
+│   │   └── constants.py            # EMOTION_MAP 等共享常量
+│   ├── proactive/                  # 💬 主动对话层
+│   │   ├── __init__.py
+│   │   ├── connections.py          # 房间连接注册表（room_id → [WebSocket]）
+│   │   └── interject.py            # 当场插话（全局冷却 + 全局锁 + 精确标记）
 │   ├── room/                       # 🏠 房间层
 │   │   ├── router.py               # 消息路由：to_ai / to_user / to_all / unknown
 │   │   ├── watcher.py              # 观察：对非 to_ai 消息打标 should_ai_respond
@@ -365,7 +371,14 @@ ChatMessage {
 
 #### `core/chat_service.py`
 - `ChatService.configure(provider, system_prompt)` — 注入 LLM 和人格
-- `ChatService.chat_stream(user_message, session_id)` — 流式对话：记忆检索 → 注入 Prompt → LLM 流式 → 动作/对白分离 → 情绪解析 → 记忆提取 + 被动反思
+- `ChatService.chat_stream(user_message, session_id, message_id, addressed_to, target_user_id, sem_cache, no_reply, room_id, proactive_conv_id, proactive_speaker, caller_holds_lock)` — 流式对话：记忆检索 → 注入 Prompt → LLM 流式 → 动作/对白分离 → 情绪解析 → 记忆提取 + 被动反思
+  - `room_id`：场景标签（默认 `room_default`），写入 `conversation_history` / 心跳 / pending 标记作用域
+  - `proactive_conv_id`：非 None 时表示 proactive 插话（`is_proactive=True`），`proactive_note` 临时拼进 `llm_messages` **不进 `conv.history`**，`conv.add("user", ..., persist=False)` + `conv.add("assistant", ..., persist=False)`，精确标记 `mark_conv_responded(proactive_conv_id)`，`_post_turn_tasks` 跳过 extract
+  - `proactive_speaker`：`{user_id, user_name, session_id}` 三件套，proactive 路径下替代 `user_manager.identify_user`
+  - `caller_holds_lock=True`：调用方（`maybe_interject`）已抢全局锁，`chat_stream` 内部不再抢
+- `ChatService._get_global_lock()` — 全局串行锁（AI 唯一），to_ai 路径阻塞等锁，proactive 路径由 `maybe_interject` 外部先 `wait_for(0.02s)` 抢锁
+- `ChatService._strip_pending_section(text)` — proactive 路径专用：按 `【` 分段剔除 `【你可能该回应的消息】` 段（memory_block 用 `【...】` 作为段落标题）
+- `ChatService._post_turn_tasks(..., is_proactive=False)` — 收尾任务；`is_proactive=True` 时跳过 `extract_and_store`（触发源已在 `main.py` 跑过）
 - `ChatService._maybe_self_review(session_id, user_id, user_name)` — 断开时若会话 ≥6 轮，触发主动回看
 - `ChatService.clear_session(session_id)` — 按 `session_id:` 前缀清所有用户的对话历史
 - `ChatService.conversations` — key = `f"{session_id}:{user_id}"`，每人独立 10 轮历史
@@ -399,7 +412,7 @@ ChatMessage {
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `short_term.py` | `ConversationStore`：本次连接内 `history`（带 `created_at`，间隔 >30 分钟插时间断点）；`summaries` 字段保留但不再写入 |
+| `short_term.py` | `ConversationStore`：本次连接内 `history`（带 `created_at`，间隔 >30 分钟插时间断点）；`summaries` 字段保留但不再写入；`add()` 带 `persist: bool = True` 参数（proactive 路径传 False 避免重复写库） |
 | `summarizer.py` | 已废弃，压缩由 `room.compressor` 接管 |
 | `database.py` | SQLite 十五表 CRUD + 迁移 |
 | `vector_store.py` | ChromaDB 四 collection 读写（含 workspace_items） |
@@ -452,7 +465,7 @@ ChatMessage {
 | `conversation_history` | `session_id`, `user_id`, `role`, `room_id`, `is_addressed_to_ai`, `utterance_type`, `should_ai_respond`, `ai_responded` | 房间对话逐字（3 天清理） |
 | `rooms` | `room_id`, `room_name`, `owner_user_id`, `status`, `last_active_at` | 房间容器，默认 `room_default`（owner=`ai_self`） |
 | `room_members` | `room_id`, `user_id`, `joined_at`, `last_seen_at`, `status` | 房间成员，30 分钟不发言自然离线 |
-| `conversation_summaries` | `summary_id`, `room_id`, `start_id`, `end_id`, `summary` | 房间对话摘要，`start_id`/`end_id` 标记覆盖范围 |
+| `conversation_summaries` | `summary_id`, `room_id`, `start_id`, `end_id`, `summary`, `expires_at` | 房间对话摘要，`start_id`/`end_id` 标记覆盖范围；`expires_at = created_at + 1 天`，NULL 兼容旧数据（lifecycle 兜底清理） |
 | `feedback` | `manual_rating`, `entropy_score`, `value_tier`, `prompt_profile`, `user_message`, `ai_reply` | 训练数据源（自动熵筛 + 人工评价，所有对话入库） |
 | `llm_traces` | `task_type`, `model`, `prompt`, `response`, `parsed_ok`, `prompt_version`, `message_id` | 结构化任务调用记录，供训练记忆提取模型；`message_id` 关联 `feedback` |
 
@@ -479,8 +492,9 @@ ChatMessage {
 - `save_auto_candidate`（每轮对话结束，`main.py` 的 `ws_chat` 里调用）→ `entropy.compute_entropy_score()` 打分，**所有对话都入库**（`value_tier` 记录 `high`/`medium`/`low`），人工救回时直接 `UPDATE manual_rating`，无需补插
 - `save_feedback`（人工 👍/👎）→ 按 `message_id` upsert：已有自动行 `UPDATE manual_rating`，无行 `INSERT`（**不接关系网 trust**，独立数据）
 - `room.router` 判 `to_user` → `extractor.extract_and_store(addressed_to="to_user", target_user_id=...)`，关于目标用户的信息 `scope` 强制 `shared`，并更新 `user_user_relationships.observed_sentiment`（默认 +0.2，含负面词 -0.5）
-- `room.watcher`（非 `to_ai` 消息，异步）→ `conversation_history.should_ai_respond` 打标，**只打标不执行**
-- `room.compressor`（每 10 分钟）→ 10 分钟前 ≥5 条 或 未压缩 ≥10 条 → 写 `conversation_summaries`，`llm_traces.task_type='compress'`
+- `room.watcher`（非 `to_ai` 消息，异步）→ `conversation_history.should_ai_respond` 打标；should=1 且房间有活跃连接时由 `main.py` 的闭包调 `proactive.interject.maybe_interject` 触发当场插话
+- `proactive.interject`（插话落地）→ `conversation_history.append_conversation(assistant)` + `feedback.manager.cache_pending` + `save_auto_candidate` + `maybe_trigger_compress`
+- `room.compressor`（每 10 分钟 + append 后 `maybe_trigger_compress` 立即检查）→ 10 分钟前 ≥5 条 或 未压缩 ≥15 条（保留最新 5 条）→ 写 `conversation_summaries`（`expires_at = created_at + 1 天`），`llm_traces.task_type='compress'`
 
 #### 语义判断（Ruhui）
 
@@ -550,10 +564,12 @@ LLM 只负责识别时间表达并原样输出（`expires_at_hint`），计算�
 
 #### 房间对话压缩（`room.compressor`）
 
-独立 10 分钟循环（`compress_loop`），两种触发：
+独立 10 分钟循环（`compress_loop`）+ append 后的 `maybe_trigger_compress()` 轻量触发，两种触发：
 
 - **常规**：10 分钟前的未压缩消息 ≥ 5 条
-- **超量**：未压缩总数 ≥ 10 条（不等 10 分钟）
+- **超量**：未压缩总数 ≥ 15 条（不等 10 分钟，保留最新 5 条不压）
+
+`_write_summary` 写 `expires_at = created_at + 1 天`。`_compress_lock` 防并发。`_COMPRESS_PROMPT` 保信息版（保留时间性信息、约定/待办/承诺、关键原话引用）。`purge_expired_summaries` 删过期摘要 + 兼容历史 NULL 数据（`created_at < now - 1 天` 兜底清理）。
 
 流程：`_select_uncompressed` 跳过已被 `conversation_summaries` 覆盖的 id 范围 → 拼对话文本 → LLM 压缩成 2-3 句 → 写 `conversation_summaries(start_id, end_id, summary)` → 埋点 `llm_traces.task_type='compress'`。
 
@@ -608,7 +624,7 @@ LLM 空返回重试 2 次，仍空则跳过。原始 `conversation_history` **�
 
 **默认房间**：`room_default`（`渊鸢的房间`，owner=`ai_self`），登录时 `join_room` 自动加入，无新建房间功能。
 
-**活跃判定**：每轮聊天消息 `touch_member` 更新 `last_seen_at`，`list_active_members(active_minutes=30)` 取 30 分钟内有发言的成员。登录不算发言，刚登录没说话的用户在 `build_memory_block` 里由当前用户显式补进成员列表。
+**活跃判定**：每轮聊天消息 `touch_member` 更新 `last_seen_at`，`list_active_members(active_minutes=30)` 取 30 分钟内有发言的成员。**登录不算发言**——`join_room` 首次 INSERT 时 `last_seen_at` 写 `1970-01-01T00:00:00`（满足 `NOT NULL` 约束，且不会被 `list_active_members` 的 `last_seen_at > cutoff` 命中）。刚登录没说话的用户在 `build_memory_block` 里由当前用户显式补进成员列表。
 
 **消息路由**（`room/router.py`）：
 
@@ -631,7 +647,10 @@ LLM 空返回重试 2 次，仍空则跳过。原始 `conversation_history` **�
 
 **`to_ai`**：正常 `chat_stream`。AI 回复后把 `last_route_by_room` 标 `speaker_id="ai_self"`，供下一句"追问 AI"继承。
 
-**`should_ai_respond` 消费**：只打标不执行（`should_ai_respond=1` 的消息在下一轮 `to_ai` 的 `【你可能该回应的消息】` 段注入，作为兜底）；`to_ai` 回复后 `mark_pending_responded` 把当前所有 pending 标 `ai_responded=1`。**真正的"当场插话"留给 `proactive` 模块**。
+**`should_ai_respond` 消费**：
+
+- **主路径（proactive 插话）**：`main.py` 里 watcher 打标后走 `_watch_and_interject` 闭包，should=1 且房间有活跃连接 → `proactive.interject.maybe_interject` 触发当场插话；全局冷却 15s + 全局锁（AI 唯一）+ 插话完成后 `mark_conv_responded(conv_id)` 精确标记
+- **兜底路径**：房间无连接时跳过插话，消息留给下一轮 `to_ai` 的 `【你可能该回应的消息】` 段注入；`to_ai` 回复后 `mark_pending_responded` 房间级粗标记（兼容旧调用）
 
 
 #### 长期记忆：关系网（relationships）
@@ -727,11 +746,63 @@ python backend/memory_cli.py list                          # 列出 user_memorie
 python backend/memory_cli.py stats                         # 统计
 python backend/memory_cli.py list-nearby --threshold 0.25  # 列出相近记忆对（验证融合效果）
 
+### 5.5 主动对话层（proactive）
+
+**职责**：AI 主动发起对话。当前已实现"当场插话"（`should_ai_respond=1` 触发），任务型主动（`expires_at` 到期提醒）和社交型主动（沉默/情绪/时段）待实现。
+
+**文件**：
+
+| 文件 | 职责 |
+|---|---|
+| `proactive/connections.py` | 房间连接注册表 `ConnectionRegistry`：`room_id → {ws: ConnectionInfo}`，进程级单例 `registry` |
+| `proactive/interject.py` | 当场插话：全局冷却 15s + 全局锁（AI 唯一）+ 非阻塞抢锁 + 精确标记 pending |
+
+**连接注册**：
+
+- `main.py` 的 `login` 分支：`await registry.register(room_id, ws, session_id, user_id, user_name)`
+- `main.py` 的 `WebSocketDisconnect` / `Exception` 分支：`await registry.unregister(ws)`
+
+**插话链路**：
+非 to_ai 消息 → main.py append_conversation → 异步 watcher.mark_should_respond
+↓ should == 1
+maybe_interject(room_id, conv_id, registry)
+├── 房间无连接 → 跳过（留给 to_ai 兜底注入）
+├── 全局冷却中（15s）→ 跳过
+├── AI 忙（全局锁被占，wait_for 0.05s 超时）→ 跳过
+└── 触发插话：
+chat_stream(proactive_speaker=..., proactive_conv_id=conv_id, caller_holds_lock=True)
+├── proactive_note 临时拼进 llm_messages（不进 conv.history）
+├── conv.add("user", proactive_note, persist=False)
+├── conv.add("assistant", reply, persist=False)
+├── 精准标记 mark_conv_responded(proactive_conv_id)
+└── _post_turn_tasks 跳过 extract（触发源已在 main.py 跑过）
+→ interject.py：
+├── database.append_conversation(assistant, full_reply)
+├── feedback.manager.cache_pending(message_id, feedback_context)
+├── feedback.manager.save_auto_candidate(feedback_context)
+├── maybe_trigger_compress（插话落地后立即检查）
+└── 推送给房间所有活跃连接（type=message, proactive=True） + 逐句 TTS
+
+
+**全局锁（AI 唯一）**：
+
+- `ChatService._global_lock`（`asyncio.Lock`，懒加载）
+- to_ai 路径：阻塞等锁
+- proactive 路径：`maybe_interject` 外部先抢锁（`wait_for 0.05s`，抢不到就跳过插话），`chat_stream(caller_holds_lock=True)` 内部不再抢
+- 保证"AI 只有一张嘴"，多人热聊时 B 的 to_ai 会等 A 回复完成
+
+**全局冷却（15s）**：
+
+- `proactive/interject.py` 的 `_last_proactive_at` + `_cooldown_lock`
+- 冷却期间新触发的插话直接跳过
+- 抢到锁后立刻打时间戳（失败也算"插过"，避免死循环重试）
+
+
 ### 6. Feedback 层
 
 | 文件 | 说明 |
 |------|------|
-| `feedback/manager.py` | `save_feedback()` / `save_auto_candidate()` / `get_feedback_stats()`，写入 SQLite `feedback` 表 |
+| `feedback/manager.py` | `save_feedback()` / `save_auto_candidate()` / `get_feedback_stats()`，写入 SQLite `feedback` 表；进程级 `pending_feedback`（`cache_pending` / `pop_pending`，供 `main.py` 和 `proactive/interject.py` 共享） |
 | `feedback/entropy.py` | `compute_entropy_score()` / `_is_low_info()` / `_frag_repeat_penalty()`，对话熵计算与分级筛网（high / medium / low）；碎片化和重复惩罚对 user_message 和 ai_reply 都生效，防止“短句堆叠但字符熵高”被误判为 high |
 
 ---
@@ -870,6 +941,34 @@ WebSocket 断开
     └── 否 → 跳过
 ```
 
+### 当场插话
+
+非 to_ai 消息（不点名 AI 或对其他用户说）
+    ↓
+main.py: append_conversation(is_addressed_to_ai=0) + touch_member
+    ↓
+异步 watcher.mark_should_respond(conv_id) → LLM 判 should_ai_respond
+    ↓ should == 1
+maybe_interject(room_id, conv_id, registry)
+    ├── 房间无连接 → 跳过，留给下一轮 to_ai 兜底注入
+    ├── 全局冷却中 → 跳过
+    ├── AI 忙 → 跳过（全局锁被占）
+    └── 抢锁成功：
+        chat_stream(proactive_speaker=..., proactive_conv_id=conv_id)
+            ├── 注入 memory_block（含【你可能该回应的消息】段，但被 _strip_pending_section 剔除）
+            ├── proactive_note 临时拼 llm_messages（不进 conv.history）
+            ├── LLM 流式生成
+            ├── 精确标记 mark_conv_responded(conv_id)
+            └── _post_turn_tasks 跳过 extract
+        → interject.py：
+            ├── database.append_conversation(assistant)  ← 插话写进房间对话流
+            ├── feedback.manager.cache_pending + save_auto_candidate
+            ├── maybe_trigger_compress
+            └── 推送给房间所有活跃连接（type=message, proactive=True）+ TTS 逐句
+    ↓
+全局冷却 15s 内不再触发插话
+
+
 ### 用户规律反思
 
 ```
@@ -942,6 +1041,11 @@ ai_reflections / ai_behaviors：不衰减、不删
 **待办（backlog）：**
 - 声纹识别（`user_manager` 接口已预留）
 - 主动对话（`proactive/`：任务型 `expires_at` 到期提醒 + 社交型沉默/情绪触发；`should_ai_respond=1` 当前只打标不执行，留给 proactive 消费）
+- 设计债（memory/ 重构时统一处理）：
+  - `conversation_history` 双职责（ConversationStore 短期窗口 + 房间长期对话流共用表）
+  - AI 回复挂触发者 `user_id` 名下（`_short_term_block` 过滤 `current_user_id` 时，凛看不到自己触发的 AI 插话）
+  - `no_reply=True` 的 `chat_stream` 分支是死代码
+-火山TTS已掉线，准备切换GPT-SoVITS/Qwen3-TTS
 - `collect.py` + `questions.json` 知识数据采集（bare profile）
 - `pending_consolidate` 期间旧记忆降权 0.7 注入（当前被完全过滤）
 - 别名表（`user_aliases` + `normalize_name`）

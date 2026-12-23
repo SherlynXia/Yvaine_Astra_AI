@@ -6,16 +6,24 @@ from datetime import datetime, timedelta
 from memory import database
 import asyncio
 
-_COMPRESS_PROMPT = """把下面这段房间对话压缩成 2-3 句话，保留：
-- 谁说了什么关键信息
-- 有没有约定、计划、待办
-- 有没有情绪明显的发言
+_COMPRESS_PROMPT = """把下面这段房间对话概括成 2-4 句话。**务必保留**：
+- 谁（用说话人名字）说了什么关键信息
+- 时间性信息（"今晚""明天""昨晚""11 月"等原话中的时间）
+- 约定、计划、待办、承诺
+- 情绪明显或重要的玩笑话
+- 直接引用的关键原话（用「」括起来）
+
+要求：
+- 不要空泛地说"他们讨论了…"，要具体到"谁说了什么"
+- 关键细节（数字、时间、人名）不要省略
+- 摘要本身控制在 200 字内
 
 对话：
 {conversation}
 
 摘要（直接输出摘要文本，不要 JSON、不要前缀）："""
 
+_compress_lock = asyncio.Lock()
 
 def _select_uncompressed(room_id: str, older_than_minutes: int = 0, limit: int = 50) -> list[dict]:
     """找 room_id 下 created_at < now - older_than_minutes 且 id 不在任何 summary 范围里的消息。
@@ -65,53 +73,49 @@ def _count_uncompressed(room_id: str) -> int:
 
 def _write_summary(room_id: str, messages: list[dict], summary_text: str) -> None:
     conn = database.get_conn()
+    now = database._now()
+    expires = (datetime.now() + timedelta(days=1)).isoformat()
     conn.execute(
         "INSERT INTO conversation_summaries "
-        "(summary_id, room_id, start_id, end_id, summary, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "(summary_id, room_id, start_id, end_id, summary, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
             f"sum_{room_id}_{messages[0]['id']}_{messages[-1]['id']}",
             room_id,
             messages[0]["id"],
             messages[-1]["id"],
             summary_text,
-            database._now(),
+            now,
+            expires,
         ),
     )
     conn.commit()
 
 
 async def compress_room(provider, room_id: str = "room_default",
-                        min_messages: int = 5, max_uncompressed: int = 10,
-                        stale_minutes: int = 10) -> dict:
+                        min_messages: int = 5, stale_minutes: int = 10,
+                        max_uncompressed: int = 15, keep_recent: int = 5) -> dict:
+    """双触发：
+    ① 10 分钟前的未压缩 ≥ 5 条 → 压这些
+    ② 未压缩总数 ≥ 15 条 → 不管时间，压最早的（总数 - 5）条，保留最新 5 条不压
     """
-    两种触发（OR）：
-      ① 未压缩总数 >= max_uncompressed（10 条）→ 不管时间，立刻压
-      ② stale_minutes（10 分钟）前的未压缩 >= min_messages（5 条）→ 压这些
-    """
-    total_uncompressed = _count_uncompressed(room_id)
     stale_messages = _select_uncompressed(room_id, older_than_minutes=stale_minutes, limit=50)
+    total_uncompressed = _count_uncompressed(room_id)
 
-    trigger_by_count = total_uncompressed >= max_uncompressed
     trigger_by_age = len(stale_messages) >= min_messages
+    trigger_by_count = total_uncompressed >= max_uncompressed
 
-    if not (trigger_by_count or trigger_by_age):
+    if not (trigger_by_age or trigger_by_count):
         return {"compressed": 0, "skipped": total_uncompressed}
 
-    if trigger_by_count:
-        # 超量优先：不管时间，压最早的 50 条
-        messages = _select_uncompressed(room_id, older_than_minutes=0, limit=50)
-        print(
-            f"[Compressor] 🚨 未压缩 {total_uncompressed} 条 ≥ {max_uncompressed}，超量触发",
-            flush=True,
-        )
-    else:
-        # 时间触发：只压 10 分钟前的
+    if trigger_by_age:
         messages = stale_messages
-        print(
-            f"[Compressor] ⏰ {stale_minutes} 分钟前 {len(stale_messages)} 条 ≥ {min_messages}，时间触发",
-            flush=True,
-        )
+        print(f"[Compressor] ⏰ {stale_minutes} 分钟前 {len(stale_messages)} 条 ≥ {min_messages}，触发", flush=True)
+    else:
+        # 超量兜底：压最早的，保留最新 keep_recent 条
+        all_uncompressed = _select_uncompressed(room_id, older_than_minutes=0, limit=50)
+        messages = all_uncompressed[:max(0, len(all_uncompressed) - keep_recent)]
+        print(f"[Compressor] 🚨 未压缩 {total_uncompressed} 条 ≥ {max_uncompressed}，超量触发，压 {len(messages)} 条（保留最新 {keep_recent} 条）", flush=True)
 
     if len(messages) < min_messages:
         return {"compressed": 0, "skipped": len(messages)}
@@ -132,8 +136,9 @@ async def compress_room(provider, room_id: str = "room_default",
             raw = await provider.chat(
                 [{"role": "user", "content": prompt}],
                 temperature=0.3,
-                max_tokens=400,
+                max_tokens=500,
             )
+            print(f"[Compressor] 🔎 调用结果: type={type(raw).__name__} len={len(raw) if raw else 0} prompt_len={len(prompt)}", flush=True)
         except Exception as e:
             print(f"[Compressor] ⚠️ LLM 调用失败（第 {attempt+1} 次）: {e}", flush=True)
             raw = ""
@@ -152,7 +157,7 @@ async def compress_room(provider, room_id: str = "room_default",
             prompt=prompt,
             response=raw or "",
             parsed_ok=1 if summary and len(summary) >= 10 else 0,
-            prompt_version="v1",
+            prompt_version="v2",
             message_id="",
         )
     except Exception as e:
@@ -162,9 +167,31 @@ async def compress_room(provider, room_id: str = "room_default",
         print(f"[Compressor] ⚠️ 压缩结果为空（2 次），跳过 | messages={len(messages)} raw={raw[:100]!r}", flush=True)
         return {"compressed": 0, "skipped": len(messages)}
 
-    _write_summary(room_id, messages, summary[:500])
+    _write_summary(room_id, messages, summary[:600])
     print(f"[Compressor] 📦 压缩 {len(messages)} 条消息 → {summary[:60]}...", flush=True)
     return {"compressed": 1, "skipped": 0, "messages": len(messages)}
+
+async def maybe_trigger_compress(provider, room_id: str = "room_default",
+                                 min_messages: int = 5, stale_minutes: int = 10):
+    """轻量触发：10 分钟前的未压缩消息达到阈值就压"""
+    if provider is None:
+        return
+    try:
+        stale = _select_uncompressed(room_id, older_than_minutes=stale_minutes, limit=50)
+    except Exception as e:
+        print(f"[Compressor] ⚠️ 计数失败: {e}", flush=True)
+        return
+    if len(stale) < min_messages:
+        return
+    async with _compress_lock:
+        stale2 = _select_uncompressed(room_id, older_than_minutes=stale_minutes, limit=50)
+        if len(stale2) < min_messages:
+            return
+        try:
+            await compress_room(provider, room_id=room_id, min_messages=min_messages, stale_minutes=stale_minutes)
+        except Exception as e:
+            print(f"[Compressor] ⚠️ 增量压缩失败: {e}", flush=True)
+
 async def compress_loop(provider, interval_minutes: int = 10, room_id: str = "room_default"):
     """独立循环：每 10 分钟扫一次，压 10 分钟前 / 未压缩 ≥10 条的消息"""
     await asyncio.sleep(60)  # 启动后等 60 秒

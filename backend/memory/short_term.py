@@ -41,20 +41,17 @@ class ConversationStore:
         except Exception as e:
             print(f"[Chat] ⚠️ 加载对话历史失败: {e}", flush=True)
 
-    def add(self, role: str, content: str, is_addressed_to_ai: int = 1, utterance_type: str = ""):
+    def add(self, role: str, content: str, is_addressed_to_ai: int = 1, utterance_type: str = "", persist: bool = True):
         self.history.append({
             "role": role,
             "content": content,
             "created_at": datetime.now().isoformat(),
         })
         max_len = self.max_turns * 2
-
-        # 超过上限 4 条（2 轮）直接丢最早的 4 条，摘要由 room.compressor 在 SQLite 层做
         if len(self.history) > max_len + 4:
             self.history = self.history[4:]
 
-        # 持久化到 conversation_history
-        if self.session_id and self.user_id:
+        if persist and self.session_id and self.user_id:
             try:
                 database.append_conversation(
                     self.session_id, self.user_id, role, content,

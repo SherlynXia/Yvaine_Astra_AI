@@ -10,6 +10,7 @@ DB_PATH = Path(__file__).parent.parent / "data" / "memory.db"
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 _conn: sqlite3.Connection | None = None
+_INACTIVE_PLACEHOLDER = "1970-01-01T00:00:00"
 
 
 def get_conn() -> sqlite3.Connection:
@@ -311,6 +312,26 @@ def _init_tables():
         )
     except Exception as e:
         print(f"[Memory] ⚠️ 迁移 conversation_history 失败: {e}", flush=True)
+
+    # 迁移：conversation_summaries 加 expires_at
+    try:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()]
+        if "expires_at" not in cols:
+            conn.execute("ALTER TABLE conversation_summaries ADD COLUMN expires_at TEXT")
+            print("[Memory] 🔧 迁移：conversation_summaries 新增 expires_at 列", flush=True)
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 conversation_summaries 失败: {e}", flush=True)
+
+    # 迁移：给老的 conversation_summaries 补 expires_at（created_at + 1 天）
+    try:
+        conn.execute(
+            "UPDATE conversation_summaries "
+            "SET expires_at = datetime(created_at, '+1 day') "
+            "WHERE expires_at IS NULL"
+        )
+        conn.commit()
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 summaries expires_at 失败: {e}", flush=True)
 
     # 初始化默认房间（第一个角色初次对话直接进入）
     conn.execute(
@@ -658,11 +679,13 @@ def join_room(room_id: str, user_id: str) -> bool:
     ).fetchone()
     is_new = existing is None
     now = _now()
+    # 首次 INSERT 用极老时间戳占位：满足 NOT NULL 约束，但 list_active_members 不认它
+    # 用户发言后 touch_member 才写真实 last_seen_at
     conn.execute(
         "INSERT INTO room_members (room_id, user_id, joined_at, last_seen_at, status) "
         "VALUES (?, ?, ?, ?, 'active') "
         "ON CONFLICT(room_id, user_id) DO UPDATE SET status = 'active'",
-        (room_id, user_id, now, now),
+        (room_id, user_id, now, _INACTIVE_PLACEHOLDER),
     )
     conn.commit()
     touch_room(room_id)
@@ -745,7 +768,7 @@ def load_room_context(room_id: str, days: int = 3, limit: int = 40) -> dict:
     }
 
 def list_pending_respond(room_id: str, minutes: int = 30, limit: int = 3) -> list[dict]:
-    """最近 should_ai_respond=1 且未回应的消息"""
+    """最近 should_ai_respond=1 且未回应的消息（保持原样，不动）"""
     from datetime import timedelta
     cutoff = (datetime.now() - timedelta(minutes=minutes)).isoformat()
     conn = get_conn()
@@ -760,15 +783,53 @@ def list_pending_respond(room_id: str, minutes: int = 30, limit: int = 3) -> lis
     return [dict(r) for r in reversed(rows)]
 
 
-def mark_pending_responded(room_id: str) -> int:
-    """to_ai 回复后，把当前所有 should_ai_respond=1 的标已回应"""
+def get_conversation(conv_id: int) -> dict | None:
+    """按 id 取单条 conversation_history（含 user_name join）"""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT c.id, c.session_id, c.user_id, c.role, c.content, "
+        "c.room_id, c.is_addressed_to_ai, c.utterance_type, "
+        "c.should_ai_respond, c.ai_responded, c.created_at, "
+        "u.name AS user_name "
+        "FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
+        "WHERE c.id = ?",
+        (conv_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def mark_conv_responded(conv_id: int) -> int:
+    """单条精确标记：AI 已回应某条 pending（幂等）"""
     conn = get_conn()
     n = conn.execute(
-        "UPDATE conversation_history SET ai_responded = 1 "
-        "WHERE room_id = ? AND should_ai_respond = 1 "
+        "UPDATE conversation_history SET ai_responded = 1 WHERE id = ? "
         "AND (ai_responded IS NULL OR ai_responded = 0)",
-        (room_id,),
+        (conv_id,),
     ).rowcount
+    conn.commit()
+    return n
+
+
+def mark_pending_responded(room_id: str, conv_ids: list[int] | None = None) -> int:
+    """标记 pending 已回应。
+    - conv_ids 传入列表 → 精确标记这些 id（推荐）
+    - conv_ids 为 None → 房间级粗标记（兼容旧调用）
+    """
+    conn = get_conn()
+    if conv_ids:
+        placeholders = ",".join("?" * len(conv_ids))
+        n = conn.execute(
+            f"UPDATE conversation_history SET ai_responded = 1 "
+            f"WHERE id IN ({placeholders}) AND (ai_responded IS NULL OR ai_responded = 0)",
+            conv_ids,
+        ).rowcount
+    else:
+        n = conn.execute(
+            "UPDATE conversation_history SET ai_responded = 1 "
+            "WHERE room_id = ? AND should_ai_respond = 1 "
+            "AND (ai_responded IS NULL OR ai_responded = 0)",
+            (room_id,),
+        ).rowcount
     conn.commit()
     return n
 
@@ -777,6 +838,15 @@ def mark_pending_responded(room_id: str) -> int:
 def append_conversation(session_id: str, user_id: str, role: str, content: str,
                         room_id: str = "", is_addressed_to_ai: int = 0,
                         utterance_type: str = "") -> int:
+
+    import traceback
+    _frame = traceback.extract_stack()[-2]
+    print(
+        f"[DB] 📝 append_conversation | role={role} | content={content[:20]!r} "
+        f"| caller={_frame.filename.split('/')[-1]}:{_frame.lineno} ({_frame.name})",
+        flush=True,
+    )
+    
     conn = get_conn()
     cur = conn.execute(
         "INSERT INTO conversation_history "
@@ -1334,3 +1404,29 @@ def get_observed(uid1: str, uid2: str) -> tuple[float, int]:
     if not row:
         return 0.0, 0
     return row["observed_sentiment"] or 0.0, row["observed_mentions"] or 0
+
+def purge_expired_summaries() -> list[str]:
+    """删除已过期的 room summary。
+    - expires_at 非 NULL 且 < now → 删
+    - expires_at 为 NULL 且 created_at 超过 1 天 → 删（老数据兜底）
+    返回 summary_id 列表。
+    """
+    from datetime import timedelta
+    conn = get_conn()
+    now = _now()
+    cutoff = (datetime.now() - timedelta(days=1)).isoformat()
+    rows = conn.execute(
+        "SELECT summary_id FROM conversation_summaries "
+        "WHERE (expires_at IS NOT NULL AND expires_at < ?) "
+        "   OR (expires_at IS NULL AND created_at < ?)",
+        (now, cutoff),
+    ).fetchall()
+    if not rows:
+        return []
+    ids = [r["summary_id"] for r in rows]
+    placeholders = ",".join("?" * len(ids))
+    conn.execute(
+        f"DELETE FROM conversation_summaries WHERE summary_id IN ({placeholders})", ids
+    )
+    conn.commit()
+    return ids

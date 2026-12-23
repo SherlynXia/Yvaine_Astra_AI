@@ -5,6 +5,21 @@ from memory import database
 from .entropy import compute_entropy_score
 
 
+
+# 待评分消息缓存（进程级单例，跨 main.py / interject.py 共享）
+pending_feedback: dict[str, dict] = {}
+MAX_PENDING = 100
+
+
+def cache_pending(message_id: str, context: dict) -> None:
+    pending_feedback[message_id] = context
+    while len(pending_feedback) > MAX_PENDING:
+        oldest = next(iter(pending_feedback))
+        del pending_feedback[oldest]
+
+
+def pop_pending(message_id: str) -> dict | None:
+    return pending_feedback.pop(message_id, None)
 def save_feedback(context: dict, rating: str) -> bool:
     """人工评价：有自动行就 UPDATE manual_rating，没有就 INSERT 一行"""
     if rating not in ("good", "bad"):

@@ -27,52 +27,17 @@ def log(msg: str):
 # ========== 服务导入 ==========
 from tts import TTSService, TTS_MODE, TTSWebSocketService, TTSBidirectionalService, TTSResult
 from core.chat_service import ChatService
+from core.sentence_buffer import SentenceBuffer
+from core.constants import EMOTION_MAP
+from proactive.connections import registry
+from proactive.interject import maybe_interject
 from memory import user_manager
-from feedback.manager import save_feedback, save_auto_candidate, get_feedback_stats
+from feedback.manager import save_feedback, save_auto_candidate, get_feedback_stats, cache_pending, pop_pending
 from llm import OllamaProvider, DeepSeekProvider
 
-# ========== 句子切分 ==========
-_SENTENCE_ENDINGS = "。！？!?."
 
-# ========== 情绪映射 ==========
-EMOTION_MAP = {
-    "开心": "happy", "温柔": "neutral", "傲娇": "neutral",
-    "冷静": "neutral", "担忧": "sad", "困倦": "neutral",
-    "好奇": "surprised", "欣慰": "happy", "无奈": "sad",
-    "生气": "angry", "难过": "sad", "惊讶": "surprised",
-    "疑惑": "neutral", "调皮": "happy",
-}
-
-# ========== 待评分消息缓存 ==========
-pending_feedback: dict[str, dict] = {}
 # 每个房间的上一句路由结果，用于回答继承
 last_route_by_room: dict[str, dict] = {}
-_MAX_PENDING = 100  # 最多缓存 100 条未评分消息
-
-class SentenceBuffer:
-    """累积流式文本，遇到句末标点切出一个完整句子"""
-
-    def __init__(self, min_len: int = 2):
-        self.buffer = ""
-        self.min_len = min_len
-
-    def feed(self, text: str) -> list[str]:
-        self.buffer += text
-        sentences = []
-        start = 0
-        for i, ch in enumerate(self.buffer):
-            if ch in _SENTENCE_ENDINGS:
-                sentence = self.buffer[start:i + 1].strip()
-                if len(sentence) >= self.min_len:
-                    sentences.append(sentence)
-                start = i + 1
-        self.buffer = self.buffer[start:]
-        return sentences
-
-    def flush(self) -> str:
-        result = self.buffer.strip()
-        self.buffer = ""
-        return result
 
 
 # ========== FastAPI 应用 ==========
@@ -179,11 +144,25 @@ async def ws_chat(ws: WebSocket):
                     from memory import database
                     is_new = database.join_room("room_default", user_id)
                     if is_new:
-                        log(f"[Room] 🚪 {user.get('name')} 进入 room_default")
+                        log(f"[Room] 🚪 {user.get('name')} 进入 room_default（未发言，暂不算活跃）")
                     else:
-                        log(f"[Room] 🔄 {user.get('name')} 已在 room_default，刷新心跳")
+                        log(f"[Room] 🔄 {user.get('name')} 已在 room_default（状态保持，发言后才刷新活跃）")
                 except Exception as e:
                     log(f"[Room] ⚠️ 加入房间失败: {e}")
+
+                # ✅ 注册连接到 proactive 注册表（放这里）
+                try:
+                    await registry.register(
+                        room_id="room_default",
+                        ws=ws,
+                        session_id=session_id,
+                        user_id=user_id,
+                        user_name=current_user_name,
+                    )
+                    log(f"[Proactive] 🔗 连接已注册 | {current_user_name} → room_default")
+                except Exception as e:
+                    log(f"[Proactive] ⚠️ 注册连接失败: {e}")
+
                 await ws.send_json({
                     "type": "login_ack",
                     "userId": user_id,
@@ -199,6 +178,8 @@ async def ws_chat(ws: WebSocket):
                     "users": user_manager.list_users(),
                 })
                 continue
+
+
 
             # ---------- 新建用户 ----------
             if msg.get("type") == "create_user":
@@ -224,7 +205,7 @@ async def ws_chat(ws: WebSocket):
                 message_id = msg.get("messageId", "")
                 rating = msg.get("rating", "")
                 if message_id and rating in ("good", "bad"):
-                    context = pending_feedback.pop(message_id, None)
+                    context = pop_pending(message_id)
                     if context:
                         ok = save_feedback(context, rating)
                         log(f"[Feedback] {'✅' if ok else '❌'} {rating}: {message_id[:8]}")
@@ -312,6 +293,12 @@ async def ws_chat(ws: WebSocket):
                 except Exception as e:
                     log(f"[Room] ⚠️ 写入房间历史失败: {e}")
 
+                try:
+                    from room.compressor import maybe_trigger_compress
+                    asyncio.create_task(maybe_trigger_compress(ChatService._tool_provider, "room_default"))
+                except Exception as e:
+                    log(f"[Compressor] ⚠️ 触发检查失败: {e}")
+
                 # 异步 extract：to_user / to_all / unknown 也要提取记忆
                 if ChatService._tool_provider is not None:
                     try:
@@ -330,19 +317,23 @@ async def ws_chat(ws: WebSocket):
                     except Exception as e:
                         log(f"[Room] ⚠️ extract 调度失败: {e}")
 
-                # 异步打标
+                # 异步打标 → 如果 should=1 且房间有活跃连接，触发当场插话
                 if conv_id and ChatService._tool_provider is not None:
                     try:
                         from room.watcher import mark_should_respond
-                        asyncio.create_task(
-                            mark_should_respond(
+
+                        async def _watch_and_interject():
+                            should = await mark_should_respond(
                                 ChatService._tool_provider,
                                 conv_id=conv_id,
                                 speaker_name=current_user_name,
                                 message=user_text,
                                 room_id="room_default",
                             )
-                        )
+                            if should == 1:
+                                await maybe_interject("room_default", conv_id, registry)
+
+                        asyncio.create_task(_watch_and_interject())
                     except Exception as e:
                         log(f"[Watcher] ⚠️ 打标调度失败: {e}")
 
@@ -370,6 +361,7 @@ async def ws_chat(ws: WebSocket):
                 target_user_id=route["target_user_id"],
                 sem_cache=sem_for_route,
                 no_reply=is_no_reply,
+                room_id="room_default",
             ):
                 if event["type"] == "chunk":
                     sentences.extend(sentence_buf.feed(event["text"]))
@@ -404,10 +396,7 @@ async def ws_chat(ws: WebSocket):
                     "emotion": emotion,
                     "tts_emotion": tts_emotion,
                 }
-                pending_feedback[message_id] = feedback_context
-                while len(pending_feedback) > _MAX_PENDING:
-                    oldest = next(iter(pending_feedback))
-                    del pending_feedback[oldest]
+                cache_pending(message_id, feedback_context)
                 save_auto_candidate(feedback_context)
 
 
@@ -445,6 +434,10 @@ async def ws_chat(ws: WebSocket):
     except WebSocketDisconnect:
         log(f"💫 WebSocket 断开 | 会话: {session_id[:8]}...")
         try:
+            await registry.unregister(ws)
+        except Exception as e:
+            log(f"[Proactive] ⚠️ 注销连接失败: {e}")
+        try:
             await ChatService._maybe_self_review(
                 session_id, current_user_id, current_user_name
             )
@@ -454,6 +447,10 @@ async def ws_chat(ws: WebSocket):
         ChatService.clear_session(session_id)
     except Exception as e:
         log(f"❌ WebSocket 错误: {e}")
+        try:
+            await registry.unregister(ws)
+        except Exception:
+            pass
         user_manager.unbind_session(session_id)
         ChatService.clear_session(session_id)
 

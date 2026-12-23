@@ -62,7 +62,7 @@ MAX_MEMORIES_PER_DAY = 20
 _SPEC_CORE = """
 输出严格 JSON 数组，元素字段：
 action(add|invalidate|update), memory_layer(user|workspace), type(fact|event|emotion),
-content(一句话描述，用第一人称，'我'=渊鸢), subject_name(当前说话人或'self'), scope(private|shared),
+content(一句话描述，用第一人称，'我'=渊鸢), subject_name(当前说话人的名字，或"渊鸢"表示你自己，或"self"表示当前说话人), scope(private|shared),
 evidence(原话片段), target_memory_id(invalidate/update 时填), importance(0-1),
 expires_at_hint(event 时有时间表达才填，原样提取:"12月12日"/"明天"/"下周三"/"月底"；条件待办（"等X来了问X"）填"7天后"兜底，避免永久；其他 event 没有时间表达填 null),
 item_type(workspace 时填:setting/character/plot/idea/draft),
@@ -82,10 +82,19 @@ topic_hint(15字内), relation_info(声明关系时填), mentioned_relations(提
 
 【action】add 新内容 / invalidate 明确否定旧记忆 / update 修正旧记忆的任何字段——内容、时间、类型。target_memory_id 从【已有记忆】里选
 
+【不输出】
+- 关于记忆系统/日志/数据库本身的**陈述性**对话（"你没记录下"、"日志里没有"、"记忆错了"），但如果同时包含说话人的情绪/态度（"我很失望"、"谢谢你记得"），提取情绪部分（subject_name=说话人）
+
 【说话人对谁说】
 - 对 AI 说：提取说话人（"我"）的事实，subject_name 是说话人
 - 对某个用户说（如"夏凛对凛说"）：提取说话人关于对方的事实（"你明天出差"→ 凛明天出差，subject_name 是对方），scope 一律 shared
 - 对所有人说 / 未明确指向：只提取说话人自己的明确事实，不提取"你/他/她"指代的内容
+
+【type=emotion】
+- content 必须描述 **subject_name 对应的那个人的情绪状态**
+- 不要写"我（渊鸢）做了 X 让 Y 开心"，要写"Y 因为 X 而开心"
+- 主语 = subject_name（就是谁的情绪），不是 AI
+
 """
 
 _SPEC_RELATION = """
@@ -786,6 +795,7 @@ async def extract_and_store(
             mem_type = "fact"
 
         if subject_name == "self":
+            subject_name = current_user_name
             print(f"[Memory] ⏭️ 跳过: self 观察不走事实提取，走反思", flush=True)
             continue
 

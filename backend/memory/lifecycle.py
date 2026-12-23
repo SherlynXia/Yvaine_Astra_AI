@@ -6,6 +6,7 @@ from datetime import datetime
 from . import database, vector_store
 from .reflection import generate_reflections
 from .extractor import _llm_consolidate
+from memory import database
 
 # 只对 user_memories 生效
 TYPE_TTL_DAYS = {
@@ -212,6 +213,10 @@ async def lifecycle_loop(provider, interval_hours: float = 6.0):
                     f"过期 {result['expired']}，归档话题 {result.get('archived_topics', 0)}",
                     flush=True,
                 )
+
+            ids = database.purge_expired_summaries()
+            if ids:
+                print(f"[Memory] 🧹 清理过期房间摘要: {len(ids)} 条", flush=True)
 
             # 后台融合
             try:

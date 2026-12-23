@@ -48,7 +48,28 @@ class DeepSeekProvider(LLMProvider):
                         data = json.loads(payload)
                     except json.JSONDecodeError:
                         continue
-                    delta = data.get("choices", [{}])[0].get("delta", {})
+
+                    # 检测错误响应（DeepSeek 出错时返回 {"error": {...}}，之前被静默忽略）
+                    if data.get("error"):
+                        err = data["error"]
+                        print(
+                            f"[LLM] ❌ DeepSeek API 错误: "
+                            f"{json.dumps(err, ensure_ascii=False)[:300]}",
+                            flush=True,
+                        )
+                        return
+
+                    choices = data.get("choices") or []
+                    if not choices:
+                        # 非预期结构（无 choices 也无 error），打印一次看看
+                        print(
+                            f"[LLM] ⚠️ DeepSeek 返回无 choices: "
+                            f"{json.dumps(data, ensure_ascii=False)[:300]}",
+                            flush=True,
+                        )
+                        continue
+
+                    delta = choices[0].get("delta", {}) or {}
                     content = delta.get("content", "")
                     if content:
                         yield content

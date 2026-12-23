@@ -244,8 +244,8 @@ def retrieve_behaviors(query: str, current_user_id: str, top_k: int = 5) -> list
 
 
 # ========== 短期记忆 ==========
-def _short_term_block(room_id: str, current_user_id: str, max_chars: int = 800, days: int = 3) -> str:
-    """房间内其他人的近期对话 + 30 分钟前的压缩摘要"""
+def _short_term_block(room_id: str, current_user_id: str, max_chars: int = 2000, days: int = 3) -> str:
+    """房间内其他人的近期对话 + 压缩摘要。分段预算：摘要 1200 + 对话 400"""
     if not room_id:
         return ""
     try:
@@ -256,12 +256,18 @@ def _short_term_block(room_id: str, current_user_id: str, max_chars: int = 800, 
 
     parts = []
 
-    # 1. 压缩摘要（30 分钟前的对话）
+    # 1. 压缩摘要
     if ctx.get("summaries"):
-        summary_lines = [f"- {s['summary']}" for s in ctx["summaries"][-5:]]
-        parts.append("【房间近期摘要（30 分钟前）】\n" + "\n".join(summary_lines))
+        summary_lines = []
+        for s in ctx["summaries"][-5:]:
+            rel = _relative_time(s.get("created_at", ""))
+            summary_lines.append(f"- [{rel}] {s['summary']}")
+        summary_block = "【房间近期摘要】\n" + "\n".join(summary_lines)
+        if len(summary_block) > 1200:
+            summary_block = summary_block[:1200] + "…"
+        parts.append(summary_block)
 
-    # 2. 未压缩的近期对话（过滤当前用户）
+    # 2. 未压缩的近期对话
     msgs = [m for m in ctx.get("messages", []) if m["user_id"] != current_user_id]
     if msgs:
         lines = []
@@ -271,14 +277,14 @@ def _short_term_block(room_id: str, current_user_id: str, max_chars: int = 800, 
             content = r["content"].replace("\n", " ").strip()[:60]
             rel = _relative_time(r["created_at"])
             lines.append(f"- [{rel}] {speaker}：{content}")
-        parts.append("【房间内其他人的近期对话】\n" + "\n".join(lines))
+        dialogue_block = "【房间内其他人的近期对话】\n" + "\n".join(lines)
+        if len(dialogue_block) > 400:
+            dialogue_block = dialogue_block[:400] + "…"
+        parts.append(dialogue_block)
 
     if not parts:
         return ""
-    result = "\n\n".join(parts) + "\n"
-    if len(result) > max_chars:
-        result = result[:max_chars] + "…"
-    return result
+    return "\n\n".join(parts) + "\n"
 
 # ========== 组装 ==========
 def build_memory_block(
@@ -443,7 +449,7 @@ def build_memory_block(
         user_count = 0
 
     if user_count >= 2:
-        short_term = _short_term_block("room_default", current_user_id, max_chars=500)
+        short_term = _short_term_block("room_default", current_user_id, max_chars=2000)
         if short_term:
             short_term_str = short_term
             print(f"[Retriever] 📎 注入短期记忆（多用户房间，{user_count} 人）", flush=True)
