@@ -142,3 +142,42 @@ def parse_time_hint(hint: str) -> str | None:
         return target.isoformat()
 
     return base.replace(hour=23, minute=59, second=59, microsecond=0).isoformat()
+
+def parse_advance_hint(hint: str | None) -> int | None:
+    """解析提前量表达，返回分钟数。
+    "提前30分钟" → 30
+    "提前1小时" → 60
+    "提前一天" → 1440
+    "提前半小时" → 30
+    没提到提前量 → None
+    """
+    if not hint or not isinstance(hint, str):
+        return None
+    t = hint.strip()
+    if not t:
+        return None
+
+    # "提前X分钟" / "X分钟前"
+    m = re.search(r"提前\s*(\d+)\s*分钟", t) or re.search(r"(\d+)\s*分钟前", t)
+    if m:
+        return int(m.group(1))
+
+    # "提前X(个)小时"
+    m = re.search(r"提前\s*(\d+)\s*(?:个)?小时", t) or re.search(r"(\d+)\s*(?:个)?小时前", t)
+    if m:
+        return int(m.group(1)) * 60
+
+    # "提前X天"
+    m = re.search(r"提前\s*(\d+)\s*天", t) or re.search(r"(\d+)\s*天前", t)
+    if m:
+        return int(m.group(1)) * 1440
+
+    # 中文数词表达
+    if "半小时" in t or "半个小时" in t:
+        return 30
+    if "一小时" in t or "一个小时" in t or "1小时" in t:
+        return 60
+    if "一天" in t or "1天" in t:
+        return 1440
+
+    return None

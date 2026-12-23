@@ -333,6 +333,28 @@ def _init_tables():
     except Exception as e:
         print(f"[Memory] ⚠️ 迁移 summaries expires_at 失败: {e}", flush=True)
 
+    # 迁移：user_memories 加 proactive_reminded_at / advance_minutes
+    try:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(user_memories)").fetchall()]
+        for col, ddl in [
+            ("proactive_reminded_at", "ALTER TABLE user_memories ADD COLUMN proactive_reminded_at TEXT"),
+            ("advance_minutes", "ALTER TABLE user_memories ADD COLUMN advance_minutes INTEGER DEFAULT 0"),
+        ]:
+            if col not in cols:
+                conn.execute(ddl)
+                print(f"[Memory] 🔧 迁移：user_memories 新增 {col} 列", flush=True)
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 proactive 字段失败: {e}", flush=True)  
+
+    # 迁移：user_memories 加 is_reminder（区分"提醒任务"和"普通 event"）
+    try:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(user_memories)").fetchall()]
+        if "is_reminder" not in cols:
+            conn.execute("ALTER TABLE user_memories ADD COLUMN is_reminder INTEGER DEFAULT 0")
+            print("[Memory] 🔧 迁移：user_memories 新增 is_reminder 列", flush=True)
+    except Exception as e:
+        print(f"[Memory] ⚠️ 迁移 is_reminder 失败: {e}", flush=True)     
+
     # 初始化默认房间（第一个角色初次对话直接进入）
     conn.execute(
         "INSERT OR IGNORE INTO rooms "
@@ -377,6 +399,8 @@ def insert_user_memory(
     source_id: str | None = None,
     expires_at: str | None = None,
     status: str = "consolidated",
+    advance_minutes: int | None = None,
+    is_reminder: int = 0,
 ) -> str:
     conn = get_conn()
     mid = str(uuid.uuid4())
@@ -385,10 +409,12 @@ def insert_user_memory(
         """INSERT INTO user_memories
            (memory_id, user_id, subject_id, type, content, scope, source_id,
             importance, created_at, last_accessed, access_count, decay_applied_at,
-            expires_at, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+            expires_at, status, advance_minutes, is_reminder)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
         (mid, user_id, subject_id or user_id, mem_type, content, scope,
-         source_id or user_id, importance, now, now, now, expires_at, status),
+         source_id or user_id, importance, now, now, now, expires_at, status,
+         advance_minutes if advance_minutes is not None else 0,
+         is_reminder),
     )
     conn.commit()
     return mid
@@ -452,12 +478,13 @@ def reinforce_user_memory(memory_id: str, delta: float, reset_decay: bool = True
     return old_imp, new_imp
 
 def purge_expired_memories() -> list[str]:
-    """删除已过期的事件记忆（expires_at 已到），返回删除条数"""
+    """删除已过期 1 小时以上的事件记忆（给 reminder_loop 留 1 小时推送窗口）"""
+    from datetime import timedelta
     conn = get_conn()
-    now = _now()
+    cutoff = (datetime.now() - timedelta(hours=1)).isoformat()
     rows = conn.execute(
         "SELECT memory_id FROM user_memories WHERE expires_at IS NOT NULL AND expires_at < ?",
-        (now,),
+        (cutoff,),
     ).fetchall()
     if not rows:
         return []
@@ -832,6 +859,54 @@ def mark_pending_responded(room_id: str, conv_ids: list[int] | None = None) -> i
         ).rowcount
     conn.commit()
     return n
+
+def list_due_reminders(now: datetime | None = None) -> list[dict]:
+    """找所有到点的提醒。
+    触发时间 = expires_at - advance_minutes
+    事件本身过期超过 1 小时就跳过（错过太久无意义，标记为已处理避免下次再扫到）。
+    """
+    from datetime import timedelta
+    if now is None:
+        now = datetime.now()
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT memory_id, user_id, subject_id, content, expires_at, advance_minutes "
+        "FROM user_memories "
+        "WHERE type = 'event' AND is_reminder = 1 AND expires_at IS NOT NULL "
+        "AND proactive_reminded_at IS NULL "
+        "AND status = 'consolidated' "
+        "AND superseded_by IS NULL"
+    ).fetchall()
+    due: list[dict] = []
+    for r in rows:
+        try:
+            exp = datetime.fromisoformat(r["expires_at"])
+        except Exception:
+            continue
+        advance = r["advance_minutes"] or 0
+        trigger_time = exp - timedelta(minutes=advance)
+        if trigger_time > now:
+            continue
+        # 事件本身已过 1 小时以上 → 标记为已处理，不推送
+        if (now - exp).total_seconds() > 3600:
+            conn.execute(
+                "UPDATE user_memories SET proactive_reminded_at = ? WHERE memory_id = ?",
+                (_now(), r["memory_id"]),
+            )
+            continue
+        due.append(dict(r))
+    conn.commit()
+    return due
+
+
+def mark_reminder_sent(memory_id: str) -> None:
+    """标记某条 event 已发过提醒"""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE user_memories SET proactive_reminded_at = ? WHERE memory_id = ?",
+        (_now(), memory_id),
+    )
+    conn.commit()
 
 # ========== 对话历史（短期记忆） ==========
 
@@ -1430,3 +1505,29 @@ def purge_expired_summaries() -> list[str]:
     )
     conn.commit()
     return ids
+
+def get_next_reminder_trigger_time() -> datetime | None:
+    """找最近一条待提醒 event 的**未来**触发时间（只返回 > now 的）。
+    已过点的 reminder（目标用户不在线）不参与 sleep 计算，避免 1 秒重试死循环。"""
+    from datetime import timedelta
+    conn = get_conn()
+    now = datetime.now()
+    rows = conn.execute(
+        "SELECT expires_at, advance_minutes FROM user_memories "
+        "WHERE type = 'event' AND is_reminder = 1 AND expires_at IS NOT NULL "
+        "AND proactive_reminded_at IS NULL "
+        "AND status = 'consolidated' AND superseded_by IS NULL"
+    ).fetchall()
+    earliest = None
+    for r in rows:
+        try:
+            exp = datetime.fromisoformat(r["expires_at"])
+        except Exception:
+            continue
+        adv = r["advance_minutes"] or 0
+        trigger = exp - timedelta(minutes=adv)
+        if trigger <= now:
+            continue
+        if earliest is None or trigger < earliest:
+            earliest = trigger
+    return earliest

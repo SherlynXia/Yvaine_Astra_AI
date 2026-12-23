@@ -8,7 +8,7 @@ from datetime import date, datetime
 from . import database, vector_store, workspace, relationship
 from llm.base import LLMProvider
 from .name_match import match_names_in_text
-from .time_parser import parse_time_hint
+from .time_parser import parse_time_hint, parse_advance_hint
 
 # ========== 权重表 ==========
 POSITIVE_WEIGHTS = {
@@ -62,11 +62,29 @@ MAX_MEMORIES_PER_DAY = 20
 _SPEC_CORE = """
 输出严格 JSON 数组，元素字段：
 action(add|invalidate|update), memory_layer(user|workspace), type(fact|event|emotion),
-content(一句话描述，用第一人称，'我'=渊鸢), subject_name(当前说话人的名字，或"渊鸢"表示你自己，或"self"表示当前说话人), scope(private|shared),
+content(一句话描述), subject_name(见【subject_name 判定】),
+is_reminder(true/false，仅 type=event 时有意义，见【is_reminder 判定】),
 evidence(原话片段), target_memory_id(invalidate/update 时填), importance(0-1),
 expires_at_hint(event 时有时间表达才填，原样提取:"12月12日"/"明天"/"下周三"/"月底"；条件待办（"等X来了问X"）填"7天后"兜底，避免永久；其他 event 没有时间表达填 null),
+advance_hint(用户明确说"提前X分钟/小时/天提醒"时填原样"提前30分钟"/"提前1小时"/"提前一天"；没说提前量填 null),
 item_type(workspace 时填:setting/character/plot/idea/draft),
 topic_hint(15字内), relation_info(声明关系时填), mentioned_relations(提到已知用户且有情感时填)
+
+【subject_name 判定】
+- 默认：subject_name = 当前说话人的名字（关于说话人的事实/事件/情绪）
+- AI 自己的事 → "渊鸢"
+- **提醒类例外**：说话人说"提醒 X 做 Y"/"通知 X"/"告诉 X"/"叫 X"/"让 X" → subject_name = X（被提醒/被通知的对象）
+- **条件待办例外**："等 X 来了问 X" → subject_name = 当前说话人
+
+【is_reminder 判定】（仅 type=event 时填写，其他类型填 false）
+- true：用户明确要求 AI 在某个时间点**主动提醒/通知某人**（"提醒我开会"、"10点提醒凛看进程表"、"通知夏凛今晚交周报"）
+- false：普通的事件陈述（"夏凛今天下午要去开会"、"我明天出差"、"昨晚打游戏到12点"）
+- 关键区别：有没有"让 AI 去说一声"的意图。有 → true；只是陈述/记录 → false
+
+【content 表述】
+- content 描述的是 subject_name 对应的人要做什么/发生了什么
+- 提醒类（is_reminder=true）：写 "X 要在{时间}{做什么}"，不要写 "我（渊鸢）要提醒 X"（主语混乱）
+- 普通 event（is_reminder=false）：正常描述
 
 【memory_layer】
 - user：关于人的稳定信息（身份/喜好/目标/情绪/明确要求记住的）
@@ -699,6 +717,37 @@ async def extract_and_store(
         # strong 模式不再强制转 user：由 LLM 按内容性质判定
         # 用户说"记住"的话题素材应该进 workspace，不污染长期记忆
 
+        # ===== 提醒类 event 前置判定（必须在 workspace 分流之前） =====
+        is_reminder = 0
+        if mem_type == "event":
+            raw_ir = item.get("is_reminder")
+            llm_is_reminder = 0
+            if isinstance(raw_ir, bool):
+                llm_is_reminder = 1 if raw_ir else 0
+            elif isinstance(raw_ir, str):
+                llm_is_reminder = 1 if raw_ir.strip().lower() in ("true", "1", "yes") else 0
+            elif isinstance(raw_ir, (int, float)):
+                llm_is_reminder = 1 if raw_ir else 0
+
+            reminder_keywords = ("提醒", "通知", "叫她", "叫他", "喊", "记得")
+            keyword_hit = (
+                any(w in user_message for w in reminder_keywords)
+                or any(w in content for w in reminder_keywords)
+            )
+
+            if keyword_hit or llm_is_reminder:
+                is_reminder = 1
+                print(f"[Memory] 🔔 识别为提醒任务（keyword={keyword_hit} llm={llm_is_reminder}）", flush=True)
+                # 提醒任务是待办，不是创作素材 → 强制走 user_memories
+                if memory_layer == "workspace":
+                    print(f"[Memory] 🔀 提醒类强制从 workspace 改走 user_memories", flush=True)
+                    memory_layer = "user"
+                # 提醒任务本质是房间内的公开约定（A 让 AI 提醒 B）→ scope 强制 shared
+                # 否则 subject_id（被提醒人 B）!= user_id（说话人 A）会被"别人的私密记忆"过滤拦掉
+                if scope == "private":
+                    print(f"[Memory] 🔀 提醒类 scope 强制 private→shared", flush=True)
+                    scope = "shared"
+
         if memory_layer == "workspace":
             item_type = str(item.get("item_type", "setting")).strip()
             if item_type not in ("setting", "character", "plot", "idea", "draft"):
@@ -830,6 +879,17 @@ async def extract_and_store(
                     print(f"[Memory] 🕐 时间解析: {hint!r} → {expires_at[:10]}", flush=True)
                 else:
                     print(f"[Memory] ⚠️ 时间表达解析失败: {hint!r}", flush=True)
+
+        advance_minutes = 0
+        if mem_type == "event":
+            adv_hint = item.get("advance_hint")
+            if adv_hint and isinstance(adv_hint, str):
+                parsed = parse_advance_hint(adv_hint)
+                if parsed:
+                    advance_minutes = parsed
+                    print(f"[Memory] 🕐 提前量解析: {adv_hint!r} → {advance_minutes} 分钟", flush=True)
+
+
         # invalidate/update：LLM 明确要取代旧记忆，跳过融合直接 insert + 标记
         if action in ("invalidate", "update") and target_id:
             row = conn.execute(
@@ -847,6 +907,8 @@ async def extract_and_store(
                     scope=scope,
                     source_id=source_id,
                     expires_at=expires_at,
+                    advance_minutes=advance_minutes,
+                    is_reminder=is_reminder,
                 )
                 database.mark_superseded(
                     old_id, new_id=new_id,
@@ -898,6 +960,8 @@ async def extract_and_store(
             source_id=source_id,
             expires_at=expires_at,
             status="consolidated",
+            advance_minutes=advance_minutes,
+            is_reminder=is_reminder,
         )
         vector_store.add_user_memory(
             memory_id, content, user_id,

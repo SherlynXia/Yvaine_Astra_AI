@@ -308,13 +308,17 @@ class ChatService:
         proactive_conv_id: int | None = None,
         proactive_speaker: dict | None = None,
         caller_holds_lock: bool = False,
+        reminder_memory_id: str | None = None,
+        skip_memory: bool = False, 
+        reminder_owner_name: str = "",
     ):
         if not session_id:
             session_id = str(uuid.uuid4())
         if not message_id:
             message_id = str(uuid.uuid4())
 
-        is_proactive = proactive_conv_id is not None
+        is_reminder = reminder_memory_id is not None
+        is_proactive = proactive_conv_id is not None or is_reminder
 
         # 非 to_ai：不生成对话，只触发 extract，yield 空 final 让前端重置
         if no_reply:
@@ -370,21 +374,28 @@ class ChatService:
 
             # ---- 记忆检索 ----
             memory_block = ""
-            try:
-                raw = await asyncio.to_thread(
-                    retriever.build_memory_block, user_message, user_id, user_name, session_id,
-                    sem_cache=sem_cache,
-                )
+            if not skip_memory:
+                try:
+                    raw = await asyncio.to_thread(
+                        retriever.build_memory_block, user_message, user_id, user_name, session_id,
+                        sem_cache=sem_cache,
+                    )
+                    if isinstance(raw, str):
+                        memory_block = raw
+                        if is_proactive:
+                            memory_block = cls._strip_pending_section(memory_block)
+                    elif raw is not None:
+                        print(f"[Chat] ⚠️ build_memory_block 返回非 str: {type(raw).__name__}", flush=True)
+                except Exception as e:
+                    import traceback
+                    print(f"[Chat] ⚠️ 记忆检索失败（继续对话）: {e}", flush=True)
+                    traceback.print_exc()
                 if isinstance(raw, str):
                     memory_block = raw
                     if is_proactive:
                         memory_block = cls._strip_pending_section(memory_block)
                 elif raw is not None:
                     print(f"[Chat] ⚠️ build_memory_block 返回非 str: {type(raw).__name__}", flush=True)
-            except Exception as e:
-                import traceback
-                print(f"[Chat] ⚠️ 记忆检索失败（继续对话）: {e}", flush=True)
-                traceback.print_exc()
 
             identity_prefix = cls._build_identity_prefix(session_id, user_id, user_name) or ""
             relation_hint = cls._build_relation_hint(session_id, user_id, user_message)
@@ -401,12 +412,25 @@ class ChatService:
             _ut = sem_cache.get("utterance_type", {}) if sem_cache else {}
             _ut_top = max(_ut, key=_ut.get) if _ut else ""
 
-            # proactive 路径用特殊的 "AI 主动注意到 X 说 Y" 消息，让 LLM 明确这是插话
-            if is_proactive:
+            # proactive / reminder 的 note 用临时 messages 拼，不进 conv.history
+            if is_reminder:
+                if reminder_owner_name and reminder_owner_name != user_name:
+                    reminder_note = (
+                        f"（你注意到有一件待办到点了：{user_message}。"
+                        f"这条是 {reminder_owner_name} 托你提醒 {user_name} 的。"
+                        f"自然提醒一下 {user_name}，可以提一句是 {reminder_owner_name} 让你提醒的。）"
+                    )
+                else:
+                    reminder_note = (
+                        f"（你注意到有一件待办到点了：{user_message}。自然提醒一下 {user_name}。）"
+                    )
+                llm_messages = conv.get_messages() + [
+                    {"role": "user", "content": reminder_note}
+                ]
+            elif is_proactive:
                 proactive_note = (
                     f"（你注意到 {user_name} 刚才在房间里说：{user_message}，想自然地插一句。）"
                 )
-                # 只作为临时 messages 传给 LLM，不进 conv.history
                 llm_messages = conv.get_messages() + [
                     {"role": "user", "content": proactive_note}
                 ]
@@ -455,15 +479,17 @@ class ChatService:
 
 
             # ---- 标记 pending ----
-            if is_proactive:
-                # proactive 路径：精确标记触发源（chat_stream 内部 mark 更可靠，
-                # 即使后续 ws 推送失败，pending 也不会被重复触发）
+            if proactive_conv_id is not None:
+                # 插话：精确标记触发源
                 try:
                     n = database.mark_conv_responded(proactive_conv_id)
                     if n:
                         print(f"[Chat] ✅ 插话标记已回应: conv={proactive_conv_id}", flush=True)
                 except Exception as e:
                     print(f"[Chat] ⚠️ 插话标记失败: {e}", flush=True)
+            elif is_reminder:
+                # 提醒：不在这里标记，由 reminders.py 推送成功后 mark_reminder_sent
+                pass
             elif addressed_to == "to_ai" and reply.strip() and "你可能该回应" in memory_block:
                 # to_ai 兜底路径：保持粗标记（等 retriever 改造后再精确化）
                 try:

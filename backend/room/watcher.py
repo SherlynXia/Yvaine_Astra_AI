@@ -78,7 +78,7 @@ async def mark_should_respond(
         raw = await provider.chat(
             [{"role": "user", "content": prompt}],
             temperature=0.3,
-            max_tokens=200,
+            max_tokens=300,
         )
     except Exception as e:
         print(f"[Watcher] ⚠️ LLM 调用失败: {e}", flush=True)

@@ -112,6 +112,11 @@ def retrieve_user_memories(
         mem_status = meta.get("status", "consolidated")
         if mem_status == "superseded":
             continue
+        # 提醒任务（is_reminder=1）不被动注入：全部交给 proactive/reminders.py 主动提醒
+        # 普通 event（is_reminder=0）继续按正常规则注入
+        if meta.get("type") == "event" and meta.get("is_reminder"):
+            continue
+
         scope = meta.get("scope") or "private"
         imp = meta.get("importance", 0.5)
         score = similarity * (0.5 + imp) * SCOPE_WEIGHT.get(scope, 0.85)

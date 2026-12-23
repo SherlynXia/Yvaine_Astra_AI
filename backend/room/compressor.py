@@ -27,48 +27,63 @@ _compress_lock = asyncio.Lock()
 
 def _select_uncompressed(room_id: str, older_than_minutes: int = 0, limit: int = 50) -> list[dict]:
     """找 room_id 下 created_at < now - older_than_minutes 且 id 不在任何 summary 范围里的消息。
-    older_than_minutes=0 表示不限时间，取最早的未压缩消息。"""
+    covered 过滤在 SQL 里先做，再 LIMIT，避免先取 50 条全是已覆盖的导致返回 0。"""
     cutoff = (datetime.now() - timedelta(minutes=older_than_minutes)).isoformat()
     conn = database.get_conn()
-
-    # 已有的 summary 覆盖范围
     summaries = conn.execute(
         "SELECT start_id, end_id FROM conversation_summaries WHERE room_id = ?",
         (room_id,),
     ).fetchall()
-    covered = set()
+
+    if not summaries:
+        rows = conn.execute(
+            "SELECT c.id, c.user_id, c.role, c.content, c.created_at, u.name AS user_name "
+            "FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
+            "WHERE c.room_id = ? AND c.created_at < ? "
+            "ORDER BY c.id ASC LIMIT ?",
+            (room_id, cutoff, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    covered_conditions = " OR ".join("(c.id BETWEEN ? AND ?)" for _ in summaries)
+    params: list = [room_id, cutoff]
     for s in summaries:
-        for i in range(s["start_id"], s["end_id"] + 1):
-            covered.add(i)
+        params.extend([s["start_id"], s["end_id"]])
+    params.append(limit)
 
     rows = conn.execute(
-        "SELECT c.id, c.user_id, c.role, c.content, c.created_at, u.name AS user_name "
-        "FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
-        "WHERE c.room_id = ? AND c.created_at < ? "
-        "ORDER BY c.id ASC LIMIT ?",
-        (room_id, cutoff, limit),
+        f"SELECT c.id, c.user_id, c.role, c.content, c.created_at, u.name AS user_name "
+        f"FROM conversation_history c LEFT JOIN users u ON c.user_id = u.user_id "
+        f"WHERE c.room_id = ? AND c.created_at < ? AND NOT ({covered_conditions}) "
+        f"ORDER BY c.id ASC LIMIT ?",
+        params,
     ).fetchall()
-
-    return [dict(r) for r in rows if r["id"] not in covered]
+    return [dict(r) for r in rows]
 
 def _count_uncompressed(room_id: str) -> int:
-    """该房间当前未压缩消息总数（不限时间）"""
+    """该房间当前未压缩消息总数（用 covered 集合口径，和 _select_uncompressed 一致）"""
     conn = database.get_conn()
     summaries = conn.execute(
         "SELECT start_id, end_id FROM conversation_summaries WHERE room_id = ?",
         (room_id,),
     ).fetchall()
-    if summaries:
-        max_end = max(s["end_id"] for s in summaries)
-        row = conn.execute(
-            "SELECT COUNT(*) FROM conversation_history WHERE room_id = ? AND id > ?",
-            (room_id, max_end),
-        ).fetchone()
-    else:
+    if not summaries:
         row = conn.execute(
             "SELECT COUNT(*) FROM conversation_history WHERE room_id = ?",
             (room_id,),
         ).fetchone()
+        return row[0] if row else 0
+
+    # 用 UNION of id ranges 的差集（SQL 端算，比 Python 端快）
+    covered_conditions = " OR ".join("(id BETWEEN ? AND ?)" for _ in summaries)
+    params: list = []
+    for s in summaries:
+        params.extend([s["start_id"], s["end_id"]])
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM conversation_history "
+        f"WHERE room_id = ? AND NOT ({covered_conditions})",
+        [room_id] + params,
+    ).fetchone()
     return row[0] if row else 0
 
 def _write_summary(room_id: str, messages: list[dict], summary_text: str) -> None:

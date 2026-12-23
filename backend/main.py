@@ -79,6 +79,14 @@ async def lifespan(app: FastAPI):
 
     asyncio.create_task(_warmup())
 
+    # 3. 任务型主动（每分钟扫到期提醒）
+    if ChatService._tool_provider is None:
+        log("[Proactive] ⚠️ LLM Provider 未配置，任务型主动跳过")
+    else:
+        from proactive.reminders import reminder_loop
+        asyncio.create_task(reminder_loop(ChatService._tool_provider, registry))
+        log("[Proactive] ⏰ 任务型主动已启动（每分钟扫一次到期提醒）")
+
     yield  # ← 应用运行中
 
     # ===== shutdown =====
