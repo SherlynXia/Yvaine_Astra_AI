@@ -74,16 +74,11 @@ async def _fire_reminder(mem: dict, registry: "ConnectionRegistry") -> bool:
     owner_id = mem.get("user_id")
     content = mem.get("content") or ""
 
-    # 目标用户：subject 不是 ai_self → 推 subject；否则推发起者
     target_uid = subject_id if (subject_id and subject_id != "ai_self") else owner_id
     if not target_uid:
-        print(f"[Reminder] ⚠️ 找不到目标用户 memory={memory_id}", flush=True)
         return False
 
-    # 找目标用户当前所在房间
     room_id = database.get_user_current_room(target_uid) or "room_default"
-
-    # 找目标用户的活跃连接
     connections = registry.get(room_id)
     target_conns = [c for c in connections if c.user_id == target_uid]
     if not target_conns:
@@ -91,11 +86,8 @@ async def _fire_reminder(mem: dict, registry: "ConnectionRegistry") -> bool:
         return False
 
     target = target_conns[0]
-    session_id = target.session_id
     user_name = target.user_name
 
-    # 抢全局锁：无限等（reminder 不冷却，不该因 AI 忙就跳过）
-    # 查托付人名字（owner != target 时才有意义）
     owner_name = ""
     if owner_id and owner_id != target_uid:
         try:
@@ -104,132 +96,34 @@ async def _fire_reminder(mem: dict, registry: "ConnectionRegistry") -> bool:
         except Exception:
             owner_name = owner_id[:8]
 
-    lock = ChatService._get_global_lock()
-    await lock.acquire()
-    try:
-        # 二次检查（避免和别的路径并发重复触发）
-        mem_fresh = database.get_user_memory(memory_id)
-        if not mem_fresh or mem_fresh.get("proactive_reminded_at"):
-            return False
+    if owner_name and owner_name != user_name:
+        note = (
+            f"（你注意到有一件待办到点了：{content}。"
+            f"这条是 {owner_name} 托你提醒 {user_name} 的。"
+            f"自然提醒一下 {user_name}，可以提一句是 {owner_name} 让你提醒的。）"
+        )
+    else:
+        note = f"（你注意到有一件待办到点了：{content}。自然提醒一下 {user_name}。）"
 
-        message_id = f"reminder_{memory_id}"
-        buf = SentenceBuffer()
-        sentences: list[str] = []
-        emotion = "冷静"
-        actions: list[str] = []
+    message_id = f"reminder_{memory_id}"
 
-        async for event in ChatService.chat_stream(
-            content, session_id, message_id=message_id,
-            addressed_to="to_ai",
-            target_user_id=target_uid,
-            sem_cache=None,
-            no_reply=False,
-            room_id=room_id,
-            reminder_memory_id=memory_id,
-            proactive_speaker={
-                "user_id": target_uid,
-                "user_name": user_name,
-                "session_id": session_id,
-            },
-            caller_holds_lock=True,
-            skip_memory=True,
-            reminder_owner_name=owner_name,
-        ):
-            if event["type"] == "chunk":
-                sentences.extend(buf.feed(event["text"]))
-            elif event["type"] == "final":
-                emotion = event["emotion"]
-                actions = event.get("actions", [])
-                tail = buf.flush()
-                if tail:
-                    sentences.append(tail)
-                # 兜底：chunks 全空但 final 有 text（比如 Stream 失败 fallback）
-                if not sentences and event.get("text"):
-                    sentences.append(event["text"])
+    async def _on_complete(ok: bool):
+        if ok:
+            database.mark_reminder_sent(memory_id)
 
-        full_reply = "".join(sentences) if sentences else ""
-        if not full_reply.strip():
-            print(f"[Reminder] ⚠️ 空回复，跳过（不标记，下轮重试） memory={memory_id}", flush=True)
-            return False
-
-        # 写入 conversation_history（reminder 的 assistant 回复）
-        try:
-            database.append_conversation(
-                session_id=session_id,
-                user_id=target_uid,
-                role="assistant",
-                content=full_reply,
-                room_id=room_id,
-                is_addressed_to_ai=1,
-            )
-        except Exception as e:
-            print(f"[Reminder] ⚠️ 写入房间历史失败: {e}", flush=True)
-
-        # 反馈缓存 + 自动候选
-        tts_emotion = EMOTION_MAP.get(emotion, "")
-        feedback_context = {
-            "message_id": message_id,
-            "session_id": session_id,
-            "user_id": target_uid,
-            "user_message": content,
-            "ai_reply": full_reply,
-            "emotion": emotion,
-            "tts_emotion": tts_emotion,
-        }
-        try:
-            cache_pending(message_id, feedback_context)
-            save_auto_candidate(feedback_context)
-        except Exception as e:
-            print(f"[Reminder] ⚠️ 反馈缓存失败: {e}", flush=True)
-
-        print(f"[Reminder] 🔔 {full_reply[:60]}... | 情绪: {emotion}", flush=True)
-
-        # 推送 message
-        for conn in target_conns:
-            try:
-                await conn.ws.send_json({
-                    "type": "message",
-                    "text": full_reply,
-                    "emotion": emotion,
-                    "actions": actions,
-                    "sessionId": conn.session_id,
-                    "messageId": message_id,
-                    "proactive": True,
-                    "reminder": True,
-                })
-            except Exception as e:
-                print(f"[Reminder] ⚠️ 文本推送失败 {conn.user_name}: {e}", flush=True)
-
-        # 逐句 TTS
-        total = len(sentences)
-        for idx, sentence in enumerate(sentences):
-            try:
-                tts_result = await TTSService.synthesize_with_phonemes(
-                    sentence, emotion=tts_emotion
-                )
-            except Exception as e:
-                print(f"[Reminder] ⚠️ TTS 失败 sentence {idx}: {e}", flush=True)
-                continue
-            if not tts_result.audio_base64:
-                continue
-            payload = {
-                "type": "audio",
-                "audioBase64": tts_result.audio_base64,
-                "phonemes": [p.to_dict() for p in tts_result.phonemes] if tts_result.phonemes else None,
-                "words": [w.to_dict() for w in tts_result.words] if tts_result.words else None,
-                "durationMs": tts_result.duration_ms,
-                "sequenceIndex": idx,
-                "isLastChunk": idx == total - 1,
-            }
-            for conn in target_conns:
-                try:
-                    await conn.ws.send_json(payload)
-                except Exception as e:
-                    print(f"[Reminder] ⚠️ 音频推送失败: {e}", flush=True)
-
-        # 推送成功后标记已发（放在最后，确保推送成功才标记）
-        database.mark_reminder_sent(memory_id)
-        print(f"[Reminder] ✅ 提醒完成 memory={memory_id}", flush=True)
-        return True
-    finally:
-        lock.release()
+    from proactive.scheduler import schedule
+    return await schedule(
+        kind="reminder",
+        room_id=room_id,
+        target_users=[target_uid],
+        speaker={"user_id": "ai_self", "user_name": "渊鸢", "session_id": "proactive"},
+        note=note,
+        message_id=message_id,
+        user_message=content,
+        marker=memory_id,
+        skip_memory=True,
+        wait_for_lock=True,
+        on_complete=_on_complete,
+        reply_target="user",
+        reply_target_name=user_name,     # ← 被提醒人的名字
+    )

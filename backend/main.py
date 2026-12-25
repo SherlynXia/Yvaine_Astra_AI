@@ -87,6 +87,10 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(reminder_loop(ChatService._tool_provider, registry))
         log("[Proactive] ⏰ 任务型主动已启动（每分钟扫一次到期提醒）")
 
+        from proactive.social import social_loop
+        asyncio.create_task(social_loop(ChatService._tool_provider, registry))
+        log("[Proactive] 💬 社交型主动已启动（每 5 分钟扫一次环境）")
+
     yield  # ← 应用运行中
 
     # ===== shutdown =====
@@ -368,7 +372,6 @@ async def ws_chat(ws: WebSocket):
                 addressed_to=route["addressed_to"],
                 target_user_id=route["target_user_id"],
                 sem_cache=sem_for_route,
-                no_reply=is_no_reply,
                 room_id="room_default",
             ):
                 if event["type"] == "chunk":

@@ -33,10 +33,13 @@ Yvaine_Astra_AI/
 │   │   ├── semantic_judge.py       # Ruhui 语义判断（工作/关系/指令概率）
 │   │   ├── sentence_buffer.py      # 流式句子切分（main 和 proactive 共用）
 │   │   └── constants.py            # EMOTION_MAP 等共享常量
-│   ├── proactive/                  # 💬 主动对话层
+│   ├── proactive/                  # 💬 主动对话层（三子任务全完成）
 │   │   ├── __init__.py
 │   │   ├── connections.py          # 房间连接注册表（room_id → [WebSocket]）
-│   │   └── interject.py            # 当场插话（全局冷却 + 全局锁 + 精确标记）
+│   │   ├── scheduler.py            # 统一调度：锁/冷却/chat_stream/推送/反馈/TTS
+│   │   ├── interject.py            # 当场插话（触发判断 → scheduler）
+│   │   ├── reminders.py            # 任务型主动（expires_at 到期 → scheduler）
+│   │   └── social.py               # 社交型主动（环境判断 → scheduler）
 │   ├── room/                       # 🏠 房间层
 │   │   ├── router.py               # 消息路由：to_ai / to_user / to_all / unknown
 │   │   ├── watcher.py              # 观察：对非 to_ai 消息打标 should_ai_respond
@@ -51,10 +54,19 @@ Yvaine_Astra_AI/
 │   │   ├── websocket.py            # WS 单向流式
 │   │   └── bidi.py                 # 双向流式（phoneme）
 │   ├── memory/                     # 🧬 记忆层
-│   │   ├── short_term.py           # ConversationStore（history 带时间断点；summaries 字段已废弃）
-│   │   ├── summarizer.py           # 已废弃：压缩由 room.compressor 接管，文件保留仅作参考，后期移除
-│   │   ├── database.py             # SQLite 十五表（+ rooms / room_members / conversation_summaries）
-│   │   ├── vector_store.py         # ChromaDB 四 collection（+ workspace_items）
+│   │   ├── database/               # SQLite 存储层（拆包：8 子模块 + __init__.py re-export）
+│   │   │   ├── __init__.py         # re-export 所有（`from memory import database` 不变）
+│   │   │   ├── _core.py            # get_conn / _now / _init_tables / DB_PATH / _conn
+│   │   │   ├── users.py            # users 表
+│   │   │   ├── memories.py         # user_memories + ai_reflections + ai_behaviors
+│   │   │   ├── rooms.py            # rooms + room_members + summaries + 提醒
+│   │   │   ├── conversations.py    # conversation_history
+│   │   │   ├── feedback.py         # feedback + llm_traces
+│   │   │   ├── workspace.py        # workspace_topics + workspace_items
+│   │   │   └── relationships.py    # 关系网三张表 + 观察
+│   │   ├── short_term.py           # ConversationStore（history 跨连接持久，key=ai:{user_id}；summaries 已废弃）
+│   │   ├── summarizer.py           # 已废弃：压缩由 room.compressor 接管
+│   │   ├── vector_store.py         # ChromaDB 四 collection
 │   │   ├── extractor.py            # 事实提取 + memory_layer 分流 + 关系抽取
 │   │   ├── reflection.py           # 用户规律反思（含衰减/强化）
 │   │   ├── retriever.py            # 六段按需检索：核心事实/相关/理解/经验/工作话题/关系
@@ -371,17 +383,19 @@ ChatMessage {
 
 #### `core/chat_service.py`
 - `ChatService.configure(provider, system_prompt)` — 注入 LLM 和人格
-- `ChatService.chat_stream(user_message, session_id, message_id, addressed_to, target_user_id, sem_cache, no_reply, room_id, proactive_conv_id, proactive_speaker, caller_holds_lock)` — 流式对话：记忆检索 → 注入 Prompt → LLM 流式 → 动作/对白分离 → 情绪解析 → 记忆提取 + 被动反思
-  - `room_id`：场景标签（默认 `room_default`），写入 `conversation_history` / 心跳 / pending 标记作用域
-  - `proactive_conv_id`：非 None 时表示 proactive 插话（`is_proactive=True`），`proactive_note` 临时拼进 `llm_messages` **不进 `conv.history`**，`conv.add("user", ..., persist=False)` + `conv.add("assistant", ..., persist=False)`，精确标记 `mark_conv_responded(proactive_conv_id)`，`_post_turn_tasks` 跳过 extract
-  - `proactive_speaker`：`{user_id, user_name, session_id}` 三件套，proactive 路径下替代 `user_manager.identify_user`
-  - `caller_holds_lock=True`：调用方（`maybe_interject`）已抢全局锁，`chat_stream` 内部不再抢
+- `ChatService.chat_stream(user_message, session_id, message_id, addressed_to, target_user_id, sem_cache, room_id, proactive_conv_id, proactive_speaker, caller_holds_lock, reminder_memory_id, skip_memory, reminder_owner_name, proactive_note, reply_target, reply_target_name)` — 流式对话：记忆检索 → 注入 Prompt → LLM 流式 → 动作/对白分离 → 情绪解析 → 记忆提取 + 被动反思
+  - `is_proactive` 三路判断：`proactive_conv_id is not None or reminder_memory_id is not None or bool(proactive_note)`
+  - `proactive_note`：proactive 的统一 note（interject/reminder 走 `proactive_conv_id` / `reminder_memory_id`，social 走 `proactive_note`）
+  - `reply_target` / `reply_target_name`：`【说话人】` / `【你在对谁说】` 标注（`"user"` 单聊 / `"all"` 广播）
+  - `skip_memory`：reminder / social 精简记忆注入（reminder 只注入 identity_prefix + note）
+  - `reminder_owner_name`：兼容旧调用，`proactive_note` 有值时优先
+  - `no_reply` 参数已删除（死代码，`main.py` 的 `is_no_reply` 分支 `continue` 不调 chat_stream）
 - `ChatService._get_global_lock()` — 全局串行锁（AI 唯一），to_ai 路径阻塞等锁，proactive 路径由 `maybe_interject` 外部先 `wait_for(0.02s)` 抢锁
 - `ChatService._strip_pending_section(text)` — proactive 路径专用：按 `【` 分段剔除 `【你可能该回应的消息】` 段（memory_block 用 `【...】` 作为段落标题）
 - `ChatService._post_turn_tasks(..., is_proactive=False)` — 收尾任务；`is_proactive=True` 时跳过 `extract_and_store`（触发源已在 `main.py` 跑过）
 - `ChatService._maybe_self_review(session_id, user_id, user_name)` — 断开时若会话 ≥6 轮，触发主动回看
-- `ChatService.clear_session(session_id)` — 按 `session_id:` 前缀清所有用户的对话历史
-- `ChatService.conversations` — key = `f"{session_id}:{user_id}"`，每人独立 10 轮历史
+- `ChatService.clear_session(session_id)` — session 级清理：只清 `_relation_asked`/`_relation_pending` 的 session 级残留（ConversationStore 跨连接持久，不再按 session_id 清）
+- `ChatService.conversations` — key = `f"ai:{user_id}"`（对话对象维度，跨连接持久）；`ai:ai_self` 是 proactive 统一上下文流
 
 #### `core/action_parser.py`
 - `ActionParser` — 流式状态机，支持括号跨 chunk 切分
@@ -412,20 +426,20 @@ ChatMessage {
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `short_term.py` | `ConversationStore`：本次连接内 `history`（带 `created_at`，间隔 >30 分钟插时间断点）；`summaries` 字段保留但不再写入；`add()` 带 `persist: bool = True` 参数（proactive 路径传 False 避免重复写库） |
+| `short_term.py` | `ConversationStore`：`history` 跨连接持久（`bind()` 调 `load_conversation_by_user` 按 `is_addressed_to_ai=1` 加载）；`add()` 带 `persist: bool = True`；proactive 路径 `persist=False`；写入固定 `session_id="ai_chat"` |
 | `summarizer.py` | 已废弃，压缩由 `room.compressor` 接管 |
-| `database.py` | SQLite 十五表 CRUD + 迁移 |
+| `database/` | SQLite 十五表 CRUD + 迁移，拆包成 8 子模块（`_core`/`users`/`memories`/`rooms`/`conversations`/`feedback`/`workspace`/`relationships`），`__init__.py` re-export 保持 `from memory import database` 调用不变 |
 | `vector_store.py` | ChromaDB 四 collection 读写（含 workspace_items） |
-| `extractor.py` | 事实提取 → `user_memories`（含相近融合：单条 LLM 合并 / 多条整合重写）；`memory_layer` 分流到 workspace；`mentioned_relations` 观察；被动反思 → `ai_behaviors` |
+| `extractor.py` | 事实提取 → `user_memories`；`_SPEC_CORE` 含 `subject_name` 判定（提醒类 subject=被提醒人）+ `is_reminder` 判定（关键词命中强制 1，提醒类强制 `memory_layer="user"` + `scope="shared"`）+ `advance_hint` 解析；`memory_layer` 分流到 workspace；`mentioned_relations` 观察；被动反思 → `ai_behaviors` |
 | `reflection.py` | 用户规律反思 → `ai_reflections`，含衰减/强化（C 方案） |
-| `retriever.py` | 六段按需检索：核心事实 / 相关记忆 / 对用户的理解 / 学到的经验 / 工作话题 / 关系 |
+| `retriever.py` | 六段按需检索：核心事实 / 相关记忆 / 对用户的理解 / 学到的经验 / 工作话题 / 关系；`retrieve_user_memories` 过滤 `is_reminder=1` 的 event（提醒任务交给 proactive，普通 event 继续被动注入）；`_short_term_block` 摘要时间标注动态（`[X分钟前]`） |
 | `room/router.py` | 消息路由：实体靠关键词，意图靠 `utterance_type` 五类；回答继承 / 追问 AI / 祈使句 / 指代旧话题 |
 | `room/watcher.py` | 对 `is_addressed_to_ai=0` 的消息异步调 LLM，打标 `should_ai_respond`（只打标不执行） |
 | `room/compressor.py` | 10 分钟循环：10 分钟前 ≥5 条 或 未压缩 ≥10 条 → LLM 压缩写 `conversation_summaries` |
 | `injection_controller.py` | 纯规则注入决策：消费 Ruhui 概率 + 人名信号，决定注入哪几段 |
 | `name_match.py` | 名字匹配：长名字优先占位，解决"凛"/"夏凛"包含关系 |
-| `time_parser.py` | 中文时间表达 → 绝对日期，LLM 只识别不计算 |
-| `lifecycle.py` | TTL + 衰减（仅 user_memories）+ 话题归档 + 反思调度 |
+| `time_parser.py` | 中文时间表达 → 绝对日期（`parse_time_hint`）；`parse_advance_hint` 解析提前量（"提前30分钟" → 30） |
+| `lifecycle.py` | TTL + 衰减（仅 user_memories）+ 话题归档（`run_lifecycle_once` 加 `list_stale_topics` → `archive_workspace_topic`，返回 `archived_topics`）+ 反思调度 + `purge_expired_summaries` |
 | `workspace.py` | 工作记忆：话题匹配（LLM）+ 素材去重 + TTL 归档 + pending 迁移 |
 | `relationship.py` | 关系网：三维更新 + 融合逻辑 + 隐私梯度 + AI 观察信号 |
 | `user_manager.py` | 用户管理 + 声纹接口预留 |
@@ -454,7 +468,7 @@ ChatMessage {
 | 表 | 关键字段 | 说明 |
 | :--- | :--- | :--- |
 | `users` | `user_id`, `name`, `voiceprint` | 用户 + `ai_self` |
-| `user_memories` | `subject_id`, `scope`, `source_id`, `decay_applied_at`, `expires_at` | 用户的事实/事件/情绪 |
+| `user_memories` | `subject_id`, `scope`, `source_id`, `decay_applied_at`, `expires_at`, `is_reminder`, `advance_minutes`, `proactive_reminded_at` | 用户的事实/事件/情绪；`is_reminder=1` 是提醒任务（proactive 扫）；`advance_minutes` 提前量；`proactive_reminded_at` 已推送标记 |
 | `ai_reflections` | `user_id`, `evidence_ids`, `importance` | AI 对用户的规律，importance < 0.4 休眠 |
 | `ai_behaviors` | `user_id`, `source` | `source` 区分 `user_feedback`/`self_review` |
 | `workspace_topics` | `user_id`, `title`, `summary`, `ttl_days`, `status`, `last_touched_at` | 工作话题容器 |
@@ -465,7 +479,7 @@ ChatMessage {
 | `conversation_history` | `session_id`, `user_id`, `role`, `room_id`, `is_addressed_to_ai`, `utterance_type`, `should_ai_respond`, `ai_responded` | 房间对话逐字（3 天清理） |
 | `rooms` | `room_id`, `room_name`, `owner_user_id`, `status`, `last_active_at` | 房间容器，默认 `room_default`（owner=`ai_self`） |
 | `room_members` | `room_id`, `user_id`, `joined_at`, `last_seen_at`, `status` | 房间成员，30 分钟不发言自然离线 |
-| `conversation_summaries` | `summary_id`, `room_id`, `start_id`, `end_id`, `summary`, `expires_at` | 房间对话摘要，`start_id`/`end_id` 标记覆盖范围；`expires_at = created_at + 1 天`，NULL 兼容旧数据（lifecycle 兜底清理） |
+| `conversation_summaries` | `summary_id`, `room_id`, `start_id`, `end_id`, `summary`, `expires_at` | 房间对话摘要；`expires_at = created_at + 1 天`；`purge_expired_summaries` 只返回不删（防老消息复活），`load_room_context` 加 `expires_at > now` 过滤注入 |
 | `feedback` | `manual_rating`, `entropy_score`, `value_tier`, `prompt_profile`, `user_message`, `ai_reply` | 训练数据源（自动熵筛 + 人工评价，所有对话入库） |
 | `llm_traces` | `task_type`, `model`, `prompt`, `response`, `parsed_ok`, `prompt_version`, `message_id` | 结构化任务调用记录，供训练记忆提取模型；`message_id` 关联 `feedback` |
 
@@ -748,17 +762,65 @@ python backend/memory_cli.py list-nearby --threshold 0.25  # 列出相近记忆�
 
 ### 5.5 主动对话层（proactive）
 
-**职责**：AI 主动发起对话。当前已实现"当场插话"（`should_ai_respond=1` 触发），任务型主动（`expires_at` 到期提醒）和社交型主动（沉默/情绪/时段）待实现。
+**职责**：AI 主动发起对话。三个子任务全完成：
+
+| 子任务 | 文件 | 触发 |
+|---|---|---|
+| 当场插话 | `interject.py` | watcher 打标 `should_ai_respond=1` |
+| 任务型主动 | `reminders.py` | `user_memories` 的 `is_reminder=1` + `expires_at`（减 `advance_minutes`）到点 |
+| 社交型主动 | `social.py` | 5 分钟扫环境（沉默/情绪/时段/热聊综合判断） |
+
+**统一操作层 `scheduler.py`**：三个 trigger 都调 `schedule(kind, room_id, target_users, speaker, note, message_id, ...)` — 统一做「冷却检查 → 抢全局锁 → chat_stream → 写库 → 反馈缓存 → 推送 → TTS → on_complete 回调」。
 
 **文件**：
 
 | 文件 | 职责 |
 |---|---|
-| `proactive/connections.py` | 房间连接注册表 `ConnectionRegistry`：`room_id → {ws: ConnectionInfo}`，进程级单例 `registry` |
-| `proactive/interject.py` | 当场插话：全局冷却 15s + 全局锁（AI 唯一）+ 非阻塞抢锁 + 精确标记 pending |
+| `connections.py` | 房间连接注册表 `room_id → {ws: ConnectionInfo}`，进程级单例 `registry` |
+| `scheduler.py` | 统一操作层：锁/冷却/chat_stream/推送/反馈/TTS |
+| `interject.py` | 触发判断 → `schedule(kind="interject")` |
+| `reminders.py` | `reminder_loop`（动态 sleep：有快到的 reminder 提前醒）+ `scan_and_fire` → `schedule(kind="reminder")` |
+| `social.py` | `social_loop`（5 分钟扫）+ `scan_and_fire`（环境判断 LLM）→ `schedule(kind="social")` |
+
+**全局锁（AI 唯一）**：
+- `ChatService._global_lock`；`scheduler.schedule` 抢（`wait_for_lock=True` 无限等 / `False` 0.05s 超时跳过）
+- interject/social：`wait_for_lock=False`（跳过）
+- reminder：`wait_for_lock=True`（无限等）
+
+**全局冷却**（`scheduler` 里）：
+- interject 15s
+- social 15 分钟
+- reminder **不冷却**
+
+**proactive 的 speaker 统一 `ai_self` + `session_id="proactive"`**：
+- `ConversationStore` key = `ai:ai_self`（AI 主动对话统一上下文流，不污染用户 store）
+- `conversation_history` 的 assistant 挂 `user_id="ai_self"`、`session_id="proactive"`
+- `chat_stream` 的 `touch_member` 对 `ai_self` skip；`_post_turn_tasks` 对 `ai_self` skip 关系更新
+
+**`identity_prefix` 的 `【说话人】`/`【你在对谁说】`**：
+- `reply_target="all"` → `【说话人】渊鸢（你自己）` + `【你在对谁说】ALL（房间里的所有人，公开广播）`（interject / social 对房间）
+- `reply_target="user"` + `reply_target_name` → `【你在对谁说】凛（单独对话）`（reminder / to_ai）
+- `if single_chat:` 才生成 `如果对方问'我是谁'...`
+
+**任务型主动（reminders）**：
+- `user_memories` 加 `is_reminder` / `advance_minutes` / `proactive_reminded_at`
+- `extractor` 的 `is_reminder` 判定：关键词命中（"提醒/通知/叫她/叫他/喊/记得"）强制 1；提醒类强制 `memory_layer="user"`（前置在 workspace 分流之前）+ `scope="shared"`（防止 `subject≠speaker` 被私密过滤拦）
+- `list_due_reminders` 扫 `is_reminder=1 AND expires_at IS NOT NULL AND proactive_reminded_at IS NULL`
+- 触发时间 = `expires_at - advance_minutes`（`advance_minutes` 由 `parse_advance_hint` 解析）
+- 目标用户：`subject_id`（`!= ai_self`）或 `user_id`（`subject_id == ai_self`）；不在线跳过，1 小时后标记已处理
+- `_fire_reminder` → `schedule(kind="reminder", skip_memory=True, reply_target="user", reply_target_name=被提醒人)`；`on_complete` 回调 `mark_reminder_sent`
+
+**社交型主动（social）**：
+- 5 分钟扫一次；代码前置：`silence_minutes < 5` 热聊跳过；`list_active_members(30min)` 空（房间没人）跳过；AI 主动 < 15 分钟 / AI 回复 < 5 分钟跳过
+- LLM 环境判断（`_SOCIAL_PROMPT`：最近 10 分钟对话 + 房间状态 + AI 上次主动/回复距今时间）→ `should_speak` / `reason` / `topic_hint`
+- 深夜不 skip（prompt 引导"深夜适合关心，不聊重的话题"）
+- `should_speak=1` → `schedule(kind="social", speaker=ai_self, reply_target="all", skip_memory=True)`
+- `max_tokens=300` + JSON 截断兜底（正则拿 `should_speak`）
+- `ai_active_minutes` / `ai_reply_minutes` 传进 prompt（修 LLM"刚回应过"幻觉）
+
+**`is_reminder` event 不被动注入**：`retriever.retrieve_user_memories` 过滤 `is_reminder=1` 的 event（普通 event 继续被动注入）——避免被动提示和主动提醒双提
 
 **连接注册**：
-
 - `main.py` 的 `login` 分支：`await registry.register(room_id, ws, session_id, user_id, user_name)`
 - `main.py` 的 `WebSocketDisconnect` / `Exception` 分支：`await registry.unregister(ws)`
 
@@ -922,8 +984,8 @@ pnpm run tauri dev
 → useLive2D.speakWithPhonemes 口型同步
 → 异步后处理：
     ├── extractor.extract_and_store（to_ai 在 _post_turn_tasks 里，to_user 在 main.py 里）
-    ├── room.watcher.mark_should_respond（非 to_ai 消息，打标 should_ai_respond）
-    ├── room.compressor 每 10 分钟：10 分钟前 ≥5 条 / 未压缩 ≥10 条 → conversation_summaries
+    ├── room.watcher.mark_should_respond（非 to_ai 消息，打标 should_ai_respond；should=1 → proactive.interject）
+    ├── room.compressor 每 10 分钟 + append 后 maybe_trigger_compress：10 分钟前 ≥5 条 / 未压缩 ≥15 条（保留最新 5 条）→ conversation_summaries（1 天 TTL）
     ├── llm_traces 埋点：extract / summarize / watcher / compress
     ├── feedback.manager.save_auto_candidate → feedback（所有对话入库）
     └── ConversationStore.add 溢出 → 直接丢最早的 4 条（summarizer 退役）
@@ -968,6 +1030,43 @@ maybe_interject(room_id, conv_id, registry)
     ↓
 全局冷却 15s 内不再触发插话
 
+### 任务型主动（reminder）
+
+user_memories 的 event（is_reminder=1 + expires_at 非空）
+    ↓ reminder_loop 动态 sleep（有快到点的提前醒）
+scan_and_fire → list_due_reminders（expires_at - advance_minutes <= now）
+    ↓ 目标用户在线？
+_fire_reminder → schedule(kind="reminder", skip_memory=True, reply_target="user", reply_target_name=被提醒人, wait_for_lock=True)
+    ↓
+chat_stream(proactive_speaker=ai_self, reminder_memory_id=memory_id, skip_memory=True, proactive_note=note)
+    ├── identity_prefix（【说话人】渊鸢（你自己）+【你在对谁说】凛（单独对话）+ 如果对方问我是谁）
+    ├── 不注入 memory_block（skip_memory）
+    ├── LLM 生成提醒语
+    └── 不标记 pending（由 scheduler 的 on_complete 回调 mark_reminder_sent）
+→ scheduler: append_conversation(assistant, ai_self) + feedback cache + 推送 + TTS
+→ on_complete → mark_reminder_sent
+
+### 社交型主动（social）
+
+social_loop 每 5 分钟扫
+    ↓
+代码前置：
+    ├── list_active_members(30min) 空（房间没人）→ skip
+    ├── silence_minutes < 5（热聊中）→ skip
+    ├── AI 主动 < 15 分钟 → skip
+    └── AI 回复 < 5 分钟 → skip
+    ↓
+LLM 环境判断（_SOCIAL_PROMPT）→ should_speak / reason / topic_hint
+    ↓ should_speak == 1
+schedule(kind="social", speaker=ai_self, reply_target="all", skip_memory=True, wait_for_lock=False)
+    ↓
+chat_stream(proactive_note=note, reply_target="all", skip_memory=True, proactive_speaker=ai_self)
+    ├── identity_prefix（【说话人】渊鸢（你自己）+【你在对谁说】ALL（房间里的所有人，公开广播））
+    ├── LLM 生成主动话题
+    └── 无 pending 标记
+→ scheduler: append_conversation(assistant, ai_self) + 推送 + TTS
+    ↓
+全局冷却 15 分钟内不再触发 social
 
 ### 用户规律反思
 
@@ -1038,13 +1137,29 @@ ai_reflections / ai_behaviors：不衰减、不删
 - `retriever` 七段全量注入 → 按需触发（工作话题/关系段/短期记忆按条件注入），`memory_block` 从 1016 字降到 297-632 字
 - `extractor` spec 全量注入 → 拆分 `_SPEC_CORE` / `_SPEC_RELATION`，relation 规则只在人名命中时注入，prompt 从 2081 字降到 1057 字
 
+**本轮已实现（proactive + 记忆修复）：**
+- ✅ 主动对话三子任务：插话 / 任务型提醒 / 社交型主动（`proactive/scheduler.py` 统一调度）
+- ✅ 连接注册表（`proactive/connections.py`）
+- ✅ 全局锁（AI 唯一）+ 冷却（interject 15s / social 15min / reminder 不冷却）
+- ✅ `to_ai` 路径 extract 缩进修复；重复写入修复（`ConversationStore.add()` 加 `persist` 参数）；`proactive_note` 不进 `conv.history`
+- ✅ `join_room` NOT NULL 修复（首次 INSERT 用 `1970-01-01` 占位）；登录不算活跃
+- ✅ `conversation_summaries` 1 天 TTL；`compressor` 修 covered 口径 + `INSERT OR REPLACE` + `_compress_lock` + 保信息版 prompt + 摘要时间动态
+- ✅ `_strip_pending_section` 按 `【` 分段；`lifecycle` 加 workspace 归档
+- ✅ `ConversationStore` key 改 `ai:{user_id}`（跨连接持久）；`_relation_asked` / `_relation_pending` key 改 `user_id`；`no_reply` 死代码删除
+- ✅ `database.py` 拆包成 `memory/database/`（8 子模块 + re-export）
+- ✅ `identity_prefix` 的 `【说话人】`/`【你在对谁说】`（`reply_target` / `reply_target_name`）
+- ✅ `proactive` 的 speaker 统一 `ai_self` + `session_id="proactive"`（AI 主动对话统一上下文流 `ai:ai_self`）
+
 **待办（backlog）：**
 - 声纹识别（`user_manager` 接口已预留）
-- 主动对话（`proactive/`：任务型 `expires_at` 到期提醒 + 社交型沉默/情绪触发；`should_ai_respond=1` 当前只打标不执行，留给 proactive 消费）
-- 设计债（memory/ 重构时统一处理）：
+- **阶段 2（三层抽象）**：`ai/engine.py`（`AIEngine.perceive/respond/tick`）+ `environment/base.py`（`EnvironmentEvent` / `EnvironmentState` / `AIResponse`）+ `environment/room.py`（`RoomEnvironment`）；`chat_stream` 内部改成"消费事件 → 产响应"；`main.py` 的 `ws_chat` 拆 IO adapter + 环境调用
+- TTS `45000292`（火山引擎配额）— 准备切换 GPT-SoVITS / Qwen3-TTS
+- 设计债（阶段 2 重构时处理）：
   - `conversation_history` 双职责（ConversationStore 短期窗口 + 房间长期对话流共用表）
-  - AI 回复挂触发者 `user_id` 名下（`_short_term_block` 过滤 `current_user_id` 时，凛看不到自己触发的 AI 插话）
-  - `no_reply=True` 的 `chat_stream` 分支是死代码
+  - AI 回复挂触发者 `user_id` 名下（`_short_term_block` 过滤 `current_user_id` 时，凛看不到自己触发的 AI 插话；proactive 已统一 `ai_self`，to_ai 的 assistant 仍挂用户）
+  - `no_reply` 死代码（已删）
+- `_short_term_block` `max_chars` 500 → 2000（可选，长对话截断）
+- `purge_expired_summaries` 改"不删只返回 + `load_room_context` 过滤过期"（如还没应用）
 -火山TTS已掉线，准备切换GPT-SoVITS/Qwen3-TTS
 - `collect.py` + `questions.json` 知识数据采集（bare profile）
 - `pending_consolidate` 期间旧记忆降权 0.7 注入（当前被完全过滤）
