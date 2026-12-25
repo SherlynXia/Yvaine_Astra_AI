@@ -73,3 +73,14 @@ class DeepSeekProvider(LLMProvider):
                     content = delta.get("content", "")
                     if content:
                         yield content
+                    else:
+                        fr = choices[0].get("finish_reason")
+                        if fr:
+                            # 诊断：打印 delta 全部字段（看有没有 reasoning_content）
+                            print(
+                                f"[LLM] ⚠️ 空 content, finish_reason={fr!r} | "
+                                f"delta_keys={list(delta.keys())} | "
+                                f"reasoning_len={len(delta.get('reasoning_content') or '')} | "
+                                f"delta_preview={json.dumps(delta, ensure_ascii=False)[:300]}",
+                                flush=True,
+                            )

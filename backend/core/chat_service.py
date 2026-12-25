@@ -41,14 +41,14 @@ class ChatService:
 
     @classmethod
     def _get_or_create_conv(cls, session_id: str, user_id: str, room_id: str = "room_default") -> ConversationStore:
-        conv_key = f"{session_id}:{user_id}"
+        conv_key = f"ai:{user_id}"   # 对话对象维度，跨连接持久
         if conv_key not in cls.conversations:
             conv = ConversationStore(
                 max_turns=10, system_prompt=cls._system_prompt,
             )
             conv.bind(session_id, user_id, room_id=room_id)
             cls.conversations[conv_key] = conv
-            print(f"[Chat] 🆕 新建会话: {conv_key[:16]}... room={room_id}", flush=True)
+            print(f"[Chat] 🆕 新建会话: {conv_key} room={room_id}", flush=True)
         return cls.conversations[conv_key]
 
     @classmethod
@@ -74,10 +74,27 @@ class ChatService:
         session_id: str,
         user_id: str,
         user_name: str,
+        reply_target: str = "user",
+        reply_target_name: str = "",
     ) -> str:
         now = datetime.now()
         weekday = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][now.weekday()]
         time_str = now.strftime(f"%Y-%m-%d %H:%M，{weekday}")
+
+        # 说话人：ai_self 时是「渊鸢（你自己）」，否则是用户名字
+        if user_id == "ai_self":
+            speaker_text = "渊鸢（你自己）"
+        else:
+            speaker_text = user_name
+
+        # 对话对象
+        if reply_target == "all":
+            target_text = "ALL（房间里的所有人，公开广播）"
+            single_chat = False
+        else:
+            target_name = reply_target_name or user_name
+            target_text = f"{target_name}（单独对话）"
+            single_chat = True
 
         try:
             all_users = user_manager.list_users()
@@ -93,14 +110,18 @@ class ChatService:
         prefix = (
             f"\n\n【当前时间】{time_str}\n"
             f"如果对方问'现在几点'或'今天几号'，用这个时间回答。\n"
-            f"\n【当前对话对象】名字：{user_name}\n"
-            f"如果对方问'我是谁'，直接回答「{user_name}」。\n"
+            f"\n【说话人】{speaker_text}\n"
+            f"【你在对谁说】{target_text}\n"
+        )
+        if single_chat:
+            target_name = reply_target_name or user_name
+            prefix += f"如果对方问'我是谁'，直接回答「{target_name}」。\n"
+        prefix += (
             f"\n【你已经认识的人】{known_text}\n"
             f"规则：如果对方提到一个不在这份名单里的名字，"
             f"**不要假装认识**，自然地追问一句「（那个名字）是谁呀？」。\n"
             f"如果对方回答了身份（比如'是我朋友'），你可以记住这条关系。\n"
         )
-
         return prefix
 
     @classmethod
@@ -109,7 +130,10 @@ class ChatService:
         1. 有人对当前用户声称过关系，但当前用户还没确认（双向确认，优先）
         2. 用户提到 X 但关系未知（C 方案）
         """
-        asked = cls._relation_asked.setdefault(session_id, set())
+        # social 路径 speaker 是 ai_self，不查关系（避免往 _relation_asked["social"] 写脏数据）
+        if user_id == "ai_self":
+            return ""
+        asked = cls._relation_asked.setdefault(user_id, set())   # user_id 维度，跨连接持久
 
         # 场景 1：双向确认
         conn = database.get_conn()
@@ -174,7 +198,7 @@ class ChatService:
         if any(n in user_message for n in ("不是", "不算是", "没有", "不算")):
             for kw in relation_kws:
                 if kw in user_message:
-                    cls._relation_pending.pop(session_id, None)
+                    cls._relation_pending.pop(user_id, None)
                     print(f"[Chat] ⏭️ 用户否定关系: {target_name}", flush=True)
                     return
 
@@ -186,12 +210,12 @@ class ChatService:
                     "confidence": 0.85,
                     "evidence": user_message,
                 })
-                cls._relation_pending.pop(session_id, None)
+                cls._relation_pending.pop(user_id, None)
                 print(f"[Chat] ✅ 关系确认: → {target_name} ({rtype})", flush=True)
                 return
 
         # 用户没回答关系，清 pending（不追问）
-        cls._relation_pending.pop(session_id, None)
+        cls._relation_pending.pop(user_id, None)
 
     @classmethod
     def _post_turn_tasks(
@@ -202,25 +226,25 @@ class ChatService:
     ) -> None:
         """对话结束后的统一收尾"""
         # 1-3 段保持原样 ...
-        pending = cls._relation_pending.get(session_id)
+        pending = cls._relation_pending.get(user_id)   # user_id 维度
         if pending:
             cls._try_resolve_pending(session_id, user_id, user_message, pending)
 
         m = re.search(r"你和([^\s，。,.!！?？]{1,20})是什么关系", reply)
         if m:
             target = m.group(1).strip()
-            cls._relation_pending[session_id] = target
+            cls._relation_pending[user_id] = target   # user_id 维度
             print(f"[Chat] 🤔 AI 询问关系: {target}（等待用户回答）", flush=True)
 
-        try:
-            relationship.update_after_turn(user_id, user_message, reply)
-        except Exception as e:
-            print(f"[Chat] ⚠️ 关系更新失败: {e}", flush=True)
-
-        try:
-            relationship.try_auto_detect_relation(user_id, user_message)
-        except Exception as e:
-            print(f"[Chat] ⚠️ 关系识别失败: {e}", flush=True)
+        if user_id != "ai_self":
+            try:
+                relationship.update_after_turn(user_id, user_message, reply)
+            except Exception as e:
+                print(f"[Chat] ⚠️ 关系更新失败: {e}", flush=True)
+            try:
+                relationship.try_auto_detect_relation(user_id, user_message)
+            except Exception as e:
+                print(f"[Chat] ⚠️ 关系识别失败: {e}", flush=True)
 
         # 4. 异步 extract：proactive 路径跳过（触发源的 extract 已在 main.py no_reply 里跑过）
         if not is_proactive:
@@ -303,14 +327,16 @@ class ChatService:
     async def chat_stream(
         cls, user_message: str, session_id: str = "", message_id: str = "",
         addressed_to: str = "to_ai", target_user_id: str = "", sem_cache: dict | None = None,
-        no_reply: bool = False,
         room_id: str = "room_default",
         proactive_conv_id: int | None = None,
         proactive_speaker: dict | None = None,
         caller_holds_lock: bool = False,
         reminder_memory_id: str | None = None,
-        skip_memory: bool = False, 
+        skip_memory: bool = False,
         reminder_owner_name: str = "",
+        proactive_note: str = "",
+        reply_target: str = "user", 
+        reply_target_name: str = "",
     ):
         if not session_id:
             session_id = str(uuid.uuid4())
@@ -318,27 +344,11 @@ class ChatService:
             message_id = str(uuid.uuid4())
 
         is_reminder = reminder_memory_id is not None
-        is_proactive = proactive_conv_id is not None or is_reminder
-
-        # 非 to_ai：不生成对话，只触发 extract，yield 空 final 让前端重置
-        if no_reply:
-            try:
-                user_id = await user_manager.identify_user(session_id=session_id)
-                user = user_manager.get_current_user(user_id)
-                user_name = user.get("name") or "对方"
-                cls._post_turn_tasks(
-                    session_id, user_id, user_name, user_message, "",
-                    message_id=message_id,
-                    addressed_to=addressed_to,
-                    target_user_id=target_user_id,
-                )
-            except Exception as e:
-                print(f"[Chat] ⚠️ no_reply extract 失败: {e}", flush=True)
-            yield {
-                "type": "final", "text": "", "emotion": "冷静",
-                "session_id": session_id, "actions": [],
-            }
-            return
+        is_proactive = (
+            proactive_conv_id is not None
+            or reminder_memory_id is not None
+            or bool(proactive_note)
+        )
 
         if cls._chat_provider is None:
             text = "抱歉，我的大脑暂时离线了..."
@@ -367,10 +377,11 @@ class ChatService:
 
             conv = cls._get_or_create_conv(session_id, user_id, room_id=room_id)
 
-            try:
-                database.touch_member(room_id, user_id)
-            except Exception as e:
-                print(f"[Chat] ⚠️ 心跳更新失败: {e}", flush=True)
+            if user_id != "ai_self":
+                try:
+                    database.touch_member(room_id, user_id)
+                except Exception as e:
+                    print(f"[Chat] ⚠️ 心跳更新失败: {e}", flush=True)
 
             # ---- 记忆检索 ----
             memory_block = ""
@@ -390,14 +401,15 @@ class ChatService:
                     import traceback
                     print(f"[Chat] ⚠️ 记忆检索失败（继续对话）: {e}", flush=True)
                     traceback.print_exc()
-                if isinstance(raw, str):
-                    memory_block = raw
-                    if is_proactive:
-                        memory_block = cls._strip_pending_section(memory_block)
-                elif raw is not None:
-                    print(f"[Chat] ⚠️ build_memory_block 返回非 str: {type(raw).__name__}", flush=True)
+                
 
-            identity_prefix = cls._build_identity_prefix(session_id, user_id, user_name) or ""
+            # social 对房间：speaker=ai_self + addressed_name 空 → 只时间
+            # 定向 social：addressed_name="夏凛" → 完整 prompt，对话对象=夏凛
+            identity_prefix = cls._build_identity_prefix(
+                session_id, user_id, user_name,
+                reply_target=reply_target,
+                reply_target_name=reply_target_name,
+            ) or ""
             relation_hint = cls._build_relation_hint(session_id, user_id, user_message)
 
             original_prompt = conv.system_prompt or ""
@@ -409,31 +421,36 @@ class ChatService:
             else:
                 print("[Chat] 🧠 注入记忆 0 条", flush=True)
 
+            # 诊断：proactive 路径打印 identity_prefix（确认【说话人】/【你在对谁说】生效）
+            if identity_prefix:
+                print(f"[Chat] 📄 identity_prefix:\n{identity_prefix}", flush=True)
+
             _ut = sem_cache.get("utterance_type", {}) if sem_cache else {}
             _ut_top = max(_ut, key=_ut.get) if _ut else ""
 
-            # proactive / reminder 的 note 用临时 messages 拼，不进 conv.history
+            # proactive 统一用临时 messages 拼 note，不进 conv.history
             if is_reminder:
-                if reminder_owner_name and reminder_owner_name != user_name:
-                    reminder_note = (
+                # reminder：保留 owner_name 兜底（旧调用兼容），scheduler 新调用可直接传 proactive_note
+                if proactive_note:
+                    note_text = proactive_note
+                elif reminder_owner_name and reminder_owner_name != user_name:
+                    note_text = (
                         f"（你注意到有一件待办到点了：{user_message}。"
                         f"这条是 {reminder_owner_name} 托你提醒 {user_name} 的。"
                         f"自然提醒一下 {user_name}，可以提一句是 {reminder_owner_name} 让你提醒的。）"
                     )
                 else:
-                    reminder_note = (
-                        f"（你注意到有一件待办到点了：{user_message}。自然提醒一下 {user_name}。）"
-                    )
-                llm_messages = conv.get_messages() + [
-                    {"role": "user", "content": reminder_note}
-                ]
-            elif is_proactive:
-                proactive_note = (
+                    note_text = f"（你注意到有一件待办到点了：{user_message}。自然提醒一下 {user_name}。）"
+                llm_messages = conv.get_messages() + [{"role": "user", "content": note_text}]
+            elif proactive_conv_id is not None:
+                # interject：兼容旧调用，可用 proactive_note 覆盖
+                note_text = proactive_note or (
                     f"（你注意到 {user_name} 刚才在房间里说：{user_message}，想自然地插一句。）"
                 )
-                llm_messages = conv.get_messages() + [
-                    {"role": "user", "content": proactive_note}
-                ]
+                llm_messages = conv.get_messages() + [{"role": "user", "content": note_text}]
+            elif proactive_note:
+                # social（或其他 proactive）：直接用传入的 note
+                llm_messages = conv.get_messages() + [{"role": "user", "content": proactive_note}]
             else:
                 conv.add(
                     "user", user_message,
@@ -490,6 +507,9 @@ class ChatService:
             elif is_reminder:
                 # 提醒：不在这里标记，由 reminders.py 推送成功后 mark_reminder_sent
                 pass
+            elif is_proactive:
+                # social：无标记
+                pass
             elif addressed_to == "to_ai" and reply.strip() and "你可能该回应" in memory_block:
                 # to_ai 兜底路径：保持粗标记（等 retriever 改造后再精确化）
                 try:
@@ -529,7 +549,7 @@ class ChatService:
     @classmethod
     async def _maybe_self_review(cls, session_id: str, user_id: str, user_name: str):
         """断开时检查：本次会话 >= 6 轮，触发主动回看"""
-        conv_key = f"{session_id}:{user_id}"
+        conv_key = f"ai:{user_id}"
         conv = cls.conversations.get(conv_key)
         if not conv or len(conv.history) < 12:
             return
@@ -545,10 +565,17 @@ class ChatService:
 
     @classmethod
     def clear_session(cls, session_id: str) -> None:
-        """清理该 session 下所有用户的对话历史"""
-        prefix = f"{session_id}:"
-        keys = [k for k in cls.conversations if k.startswith(prefix)]
-        for k in keys:
-            del cls.conversations[k]
-        if keys:
-            print(f"[Chat] 🗑️ 清理会话: {session_id[:8]}... ({len(keys)} 个用户)", flush=True)
+        """session 级清理：只清旧版按 session_id 存的关系状态（兼容）。
+        ConversationStore 改为跨连接持久（key=ai:{user_id}），不再按 session_id 清。
+        关系状态改用 user_id 维度（见 _relation_asked/_pending），session 级不再有残留。"""
+        n = 0
+        for k in list(cls._relation_asked.keys()):
+            if k == session_id:
+                del cls._relation_asked[k]
+                n += 1
+        for k in list(cls._relation_pending.keys()):
+            if k == session_id:
+                del cls._relation_pending[k]
+                n += 1
+        if n:
+            print(f"[Chat] 🗑️ 清理 session 级残留: {session_id[:8]}... ({n} 条)", flush=True)

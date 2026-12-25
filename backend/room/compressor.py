@@ -91,7 +91,7 @@ def _write_summary(room_id: str, messages: list[dict], summary_text: str) -> Non
     now = database._now()
     expires = (datetime.now() + timedelta(days=1)).isoformat()
     conn.execute(
-        "INSERT INTO conversation_summaries "
+        "INSERT OR REPLACE INTO conversation_summaries "
         "(summary_id, room_id, start_id, end_id, summary, created_at, expires_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
@@ -208,11 +208,12 @@ async def maybe_trigger_compress(provider, room_id: str = "room_default",
             print(f"[Compressor] ⚠️ 增量压缩失败: {e}", flush=True)
 
 async def compress_loop(provider, interval_minutes: int = 10, room_id: str = "room_default"):
-    """独立循环：每 10 分钟扫一次，压 10 分钟前 / 未压缩 ≥10 条的消息"""
-    await asyncio.sleep(60)  # 启动后等 60 秒
+    """独立循环：每 10 分钟扫一次。加 _compress_lock 避免和 maybe_trigger_compress 并发撞 UNIQUE。"""
+    await asyncio.sleep(60)
     while True:
         try:
-            await compress_room(provider, room_id=room_id)
+            async with _compress_lock:
+                await compress_room(provider, room_id=room_id)
         except Exception as e:
             print(f"[Compressor] ⚠️ 循环失败: {e}", flush=True)
         await asyncio.sleep(interval_minutes * 60)

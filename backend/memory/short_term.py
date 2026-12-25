@@ -28,14 +28,15 @@ class ConversationStore:
         self.user_id = user_id
         self.room_id = room_id or session_id
         try:
-            loaded = database.load_conversation(
-                session_id, user_id, limit=self.max_turns * 2
+            # 跨连接持久：按 user_id 查，不按 session_id
+            loaded = database.load_conversation_by_user(
+                user_id, limit=self.max_turns * 2
             )
             self.history = loaded
             if loaded:
                 print(
                     f"[Chat] 📂 从库加载对话历史: {len(loaded)} 条 "
-                    f"({session_id[:8]}:{user_id[:8]})",
+                    f"(ai:{user_id[:8]})",
                     flush=True,
                 )
         except Exception as e:
@@ -51,10 +52,10 @@ class ConversationStore:
         if len(self.history) > max_len + 4:
             self.history = self.history[4:]
 
-        if persist and self.session_id and self.user_id:
+        if persist and self.user_id:
             try:
                 database.append_conversation(
-                    self.session_id, self.user_id, role, content,
+                    "ai_chat", self.user_id, role, content,
                     room_id=self.room_id,
                     is_addressed_to_ai=is_addressed_to_ai,
                     utterance_type=utterance_type,

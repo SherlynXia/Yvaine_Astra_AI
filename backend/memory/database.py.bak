@@ -775,8 +775,9 @@ def load_room_context(room_id: str, days: int = 3, limit: int = 40) -> dict:
     # 1. 该房间所有 summary
     summaries = conn.execute(
         "SELECT start_id, end_id, summary, created_at FROM conversation_summaries "
-        "WHERE room_id = ? ORDER BY end_id ASC",
-        (room_id,),
+        "WHERE room_id = ? AND (expires_at IS NULL OR expires_at > ?) "
+        "ORDER BY end_id ASC",
+        (room_id, _now()),
     ).fetchall()
 
     # 2. 未压缩的原始对话（id > 最大 end_id）
@@ -946,6 +947,21 @@ def load_conversation(session_id: str, user_id: str, limit: int = 20) -> list[di
         for r in reversed(rows)
     ]
 
+def load_conversation_by_user(user_id: str, limit: int = 20) -> list[dict]:
+    """按 user_id 查最近的对话（跨 session_id），用于 ConversationStore 跨连接持久。
+    只加载 is_addressed_to_ai=1 的（和 AI 相关的对话，不含 to_user 的）。
+    返回按时间正序（旧→新）。"""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT role, content, created_at FROM conversation_history "
+        "WHERE user_id = ? AND is_addressed_to_ai = 1 "
+        "ORDER BY id DESC LIMIT ?",
+        (user_id, limit),
+    ).fetchall()
+    return [
+        {"role": r["role"], "content": r["content"], "created_at": r["created_at"]}
+        for r in reversed(rows)
+    ]
 
 def load_recent_conversations(session_id: str = "", room_id: str = "", days: int = 3, limit: int = 40) -> list[dict]:
     """按 session_id 或 room_id 查近期对话。room_id 优先。"""
@@ -1481,11 +1497,9 @@ def get_observed(uid1: str, uid2: str) -> tuple[float, int]:
     return row["observed_sentiment"] or 0.0, row["observed_mentions"] or 0
 
 def purge_expired_summaries() -> list[str]:
-    """删除已过期的 room summary。
-    - expires_at 非 NULL 且 < now → 删
-    - expires_at 为 NULL 且 created_at 超过 1 天 → 删（老数据兜底）
-    返回 summary_id 列表。
-    """
+    """已过期 summary 不再删除——删了之后老消息会"复活"成未压缩，导致重复压缩。
+    改为只返回（供日志统计），由 load_room_context 的 expires_at 过滤。
+    conversation_history 3 天 purge 后，老 summary 指向的 id 不存在，注入时自然被跳过。"""
     from datetime import timedelta
     conn = get_conn()
     now = _now()
@@ -1496,15 +1510,7 @@ def purge_expired_summaries() -> list[str]:
         "   OR (expires_at IS NULL AND created_at < ?)",
         (now, cutoff),
     ).fetchall()
-    if not rows:
-        return []
-    ids = [r["summary_id"] for r in rows]
-    placeholders = ",".join("?" * len(ids))
-    conn.execute(
-        f"DELETE FROM conversation_summaries WHERE summary_id IN ({placeholders})", ids
-    )
-    conn.commit()
-    return ids
+    return [r["summary_id"] for r in rows]
 
 def get_next_reminder_trigger_time() -> datetime | None:
     """找最近一条待提醒 event 的**未来**触发时间（只返回 > now 的）。
